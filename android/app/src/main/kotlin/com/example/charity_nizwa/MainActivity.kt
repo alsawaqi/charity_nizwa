@@ -1,0 +1,382 @@
+package com.example.charity_nizwa
+
+import android.app.Activity
+import android.content.Intent
+import android.util.Log
+import com.credopay.dynamic.common.PasswordResetResponse
+import com.credopay.dynamic.common.data.constant.CommonConstant
+import com.credopay.dynamic.sdk.PaymentActivity
+import com.credopay.dynamic.sdk.utils.PaymentUtils.checkSDKInit
+import com.credopay.dynamic.sdk.utils.PaymentUtils.resetLoginSession
+import com.credopay.dynamic.sdk.utils.PaymentUtils.sdkInit
+import com.credopay.dynamic.sdk.utils.PaymentUtils.setSSLPins
+import com.credopay.dynamic.sdk.utils.PaymentUtils.setupSDK
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import java.security.SecureRandom
+
+class MainActivity : FlutterActivity() {
+
+    companion object {
+        private const val TAG = "BankNizwaSDK"
+        private const val CHANNEL = "charity_indent"
+
+        private const val METHOD_CONFIGURE           = "CONFIGURE"
+        private const val METHOD_GET_SDK_STATUS      = "GET_SDK_STATUS"
+        private const val METHOD_PAYMENT             = "PAYMENT"
+        private const val METHOD_RESET_LOGIN_SESSION = "RESET_LOGIN_SESSION"
+
+        private const val EXTRA_PAYMENT_REQUEST = "payment_request"
+        private const val EXTRA_APP_NAME        = "app_name"
+        private const val EXTRA_TRANS_STATUS    = "transStatus"
+
+        private const val PAYMENT_REQUEST_CODE = 1001
+
+        private const val ENABLE_DEBUG_LOGS = true
+        private const val IS_PRODUCTION     = false
+
+        private const val AUTO_PRINT_RECEIPT = false
+        private const val ALLOW_RETRY        = true
+        private const val APP_VERSION        = "1.0.0"
+
+        private const val TRANSACTION_PURCHASE      = "0"
+        private const val TRANSACTION_SALE_WITH_TIP = "2"
+
+        private const val SSL_PIN_DEV  = "sha256/ofKZq88ArcOarWrA/f6LynHrJH4vJZfcrCXlg1omemk="
+        private const val SSL_PIN_PROD = "sha256/w065fLW+9dBuGHirUR6drF5N2kVf65AzoW/8b62UsnY="
+
+        // ← Replace these with the real credentials Bank Nizwa gave you
+        private const val TERMINAL_USERNAME = "3000036410"
+        private const val TERMINAL_PASSWORD = "fHWBsA"
+    }
+
+    private val gson  = Gson()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    @Volatile private var sdkSetupDone    = false
+    @Volatile private var sdkInitDone     = false
+    @Volatile private var sdkInitInFlight = false
+    @Volatile private var sslPinsApplied  = false
+    @Volatile private var currentTerminalPassword: String = TERMINAL_PASSWORD
+
+    private var pendingResult: MethodChannel.Result? = null
+
+    // ─── Flutter engine / channel wiring ──────────────────────────────────────
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    METHOD_CONFIGURE           -> handleConfigure(result)
+                    METHOD_GET_SDK_STATUS      -> handleGetSdkStatus(result)
+                    METHOD_PAYMENT             -> handlePayment(call, result)
+                    METHOD_RESET_LOGIN_SESSION -> handleResetLoginSession(result)
+                    else                       -> result.notImplemented()
+                }
+            }
+    }
+
+    // ─── Activity result ──────────────────────────────────────────────────────
+    // super MUST be called first so Flutter's own plugins receive their results,
+    // then we handle our payment result code.
+
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+
+        if (requestCode == PAYMENT_REQUEST_CODE) {
+            handlePaymentResult(resultCode, data)
+        }
+    }
+
+    // ─── Payment launch ───────────────────────────────────────────────────────
+
+    private fun startPaymentTransaction(
+        amountBaisa: Int,
+        tipsBaisa: Int,
+        result: MethodChannel.Result
+    ) {
+            val curnNo          = generateCurn()
+            val transactionType = if (tipsBaisa > 0) TRANSACTION_SALE_WITH_TIP else TRANSACTION_PURCHASE
+
+            val paymentRequest = hashMapOf<String, Any>(
+                "user_name"       to TERMINAL_USERNAME,
+                "pass_wd"         to currentTerminalPassword,
+                "transactionType" to transactionType,
+                "amount"          to amountBaisa.toString(),
+                "curn_no"         to curnNo,
+                "allow_retry"     to ALLOW_RETRY,
+                "prod"            to IS_PRODUCTION,
+                "auto_print"      to AUTO_PRINT_RECEIPT,
+                "app_version"     to APP_VERSION
+            )
+
+            if (tipsBaisa > 0) paymentRequest["tipAmount"] = tipsBaisa.toString()
+
+            val requestJson = gson.toJson(paymentRequest)
+            Log.d(TAG, "Launching PaymentActivity. amount=$amountBaisa curn=$curnNo prod=$IS_PRODUCTION")
+
+            pendingResult = result
+
+            val intent = Intent(this, PaymentActivity::class.java).apply {
+                putExtra(EXTRA_PAYMENT_REQUEST, requestJson)
+                putExtra(EXTRA_APP_NAME, applicationContext.packageName)
+            }
+
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, PAYMENT_REQUEST_CODE)
+    }
+
+    // ─── Payment result handling ──────────────────────────────────────────────
+
+    private fun handlePaymentResult(resultCode: Int, data: Intent?) {
+        val result    = pendingResult ?: return
+        pendingResult = null
+
+        val successCode = CommonConstant.ActivityResultCodes.TRANS_RESULT
+
+        if (resultCode != successCode) {
+            result.error(
+                "PAYMENT_CANCELLED",
+                "Payment cancelled or failed (resultCode=$resultCode)",
+                null
+            )
+            return
+        }
+
+        val transStatusJson = data?.getStringExtra(EXTRA_TRANS_STATUS)
+        if (transStatusJson.isNullOrBlank()) {
+            result.error("NO_TRANS_STATUS", "Missing transaction status in response", null)
+            return
+        }
+
+        Log.d(TAG, "transStatus raw JSON: $transStatusJson")
+
+        try {
+            val type: java.lang.reflect.Type = object : TypeToken<Map<String, Any?>>() {}.type
+            val transactionMap: Map<String, Any?> = gson.fromJson(transStatusJson, type)
+            result.success(transactionMap)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to parse transStatus", e)
+            result.error("PARSE_ERROR", "Failed to parse transaction status", e.message)
+        }
+    }
+
+    // ─── SDK init ─────────────────────────────────────────────────────────────
+
+    private fun handleConfigure(result: MethodChannel.Result) {
+        scope.launch {
+            try {
+                val (ok, err) = ensureSdkInitialized()
+                if (!ok) {
+                    result.error("SDK_INIT_FAILED", err ?: "SDK init failed", null)
+                    return@launch
+                }
+                result.success(mapOf("ok" to true, "message" to "SDK initialized successfully"))
+            } catch (e: Exception) {
+                Log.e(TAG, "SDK configuration failed", e)
+                result.error("CONFIGURE_FAILED", e.message, null)
+            }
+        }
+    }
+
+    private fun handleGetSdkStatus(result: MethodChannel.Result) {
+        result.success(
+            mapOf(
+                "initialized"    to (sdkInitDone && checkSDKInit()),
+                "sslPinsApplied" to sslPinsApplied
+            )
+        )
+    }
+
+    private fun handleResetLoginSession(result: MethodChannel.Result) {
+        scope.launch {
+            try {
+                val (ok, err) = ensureSdkInitialized()
+                if (!ok) {
+                    result.error("SDK_NOT_READY", err ?: "SDK not initialized", null)
+                    return@launch
+                }
+                withContext(Dispatchers.IO) { resetLoginSession() }
+                sdkInitDone    = false
+                sslPinsApplied = false
+                result.success(mapOf("ok" to true, "message" to "Login session reset"))
+            } catch (e: Exception) {
+                Log.e(TAG, "resetLoginSession failed", e)
+                result.error("RESET_SESSION_FAILED", e.message, null)
+            }
+        }
+    }
+
+    private fun handlePayment(call: MethodCall, result: MethodChannel.Result) {
+        if (pendingResult != null) {
+            result.error("BUSY", "A payment is already in progress", null)
+            return
+        }
+
+        val amount = call.argument<Int>("amount") ?: 0
+        val tips   = call.argument<Int>("tips")   ?: 0
+
+        if (amount <= 0) {
+            result.error("INVALID_AMOUNT", "Amount must be greater than 0", null)
+            return
+        }
+
+        scope.launch {
+            try {
+                val (ok, err) = ensureSdkInitialized()
+                if (!ok) {
+                    result.error("SDK_NOT_READY", err ?: "SDK not initialized", null)
+                    return@launch
+                }
+                startPaymentTransaction(amount, tips, result)
+            } catch (e: Exception) {
+                Log.e(TAG, "Payment initiation failed", e)
+                result.error("PAYMENT_FAILED", e.message, null)
+            }
+        }
+    }
+
+    private suspend fun ensureSdkInitialized(): Pair<Boolean, String?> =
+        withContext(Dispatchers.IO) {
+            if (sdkInitDone && checkSDKInit()) {
+                if (!sslPinsApplied) {
+                    if (!applySslPins()) return@withContext false to "Failed to apply SSL pins"
+                }
+                return@withContext true to null
+            }
+
+            if (!sdkSetupDone) {
+                setupSDK(ENABLE_DEBUG_LOGS, passwordResetListener)
+                sdkSetupDone = true
+                Log.d(TAG, "setupSDK completed")
+            }
+
+            if (sdkInitInFlight) {
+                repeat(20) {
+                    if (sdkInitDone && checkSDKInit()) return@withContext true to null
+                    Thread.sleep(150)
+                }
+            }
+
+            sdkInitInFlight = true
+            val deferred = CompletableDeferred<Pair<Boolean, String?>>()
+
+            sdkInit(
+                data            = null,
+                contextProvider = { applicationContext },
+                applicationContext.packageName
+            ) { status, err ->
+                if (status) sdkInitDone = true
+                deferred.complete(status to err)
+            }
+
+            val (ok, err) = try {
+                withTimeout(20_000) { deferred.await() }
+            } catch (t: Throwable) {
+                false to "SDK init timeout: ${t.message}"
+            } finally {
+                sdkInitInFlight = false
+            }
+
+            if (!ok) return@withContext false to (err ?: "SDK init failed")
+
+            if (!applySslPins()) return@withContext false to "SSL pinning failed"
+
+            return@withContext true to null
+        }
+
+    private fun applySslPins(): Boolean {
+        if (sslPinsApplied) return true
+        return try {
+            val pins = if (IS_PRODUCTION) listOf(SSL_PIN_PROD) else listOf(SSL_PIN_DEV)
+            val ok   = setSSLPins(pins = pins, isProduction = IS_PRODUCTION)
+            if (ok) {
+                sslPinsApplied = true
+                Log.d(TAG, "SSL pins applied (prod=$IS_PRODUCTION)")
+            } else {
+                Log.e(TAG, "setSSLPins returned false")
+            }
+            ok
+        } catch (e: Exception) {
+            Log.e(TAG, "setSSLPins failed", e)
+            false
+        }
+    }
+
+    // ─── Password reset listener ──────────────────────────────────────────────
+
+    @Volatile private var pendingNewTerminalPassword: String? = null
+
+    private val passwordResetListener: PasswordResetResponse = object : PasswordResetResponse {
+        override suspend fun onPasswordChangeResult(status: Boolean, err: String) {
+            Log.d(TAG, "Password change result: status=$status err=$err")
+    
+            if (status) {
+                // ✅ Only update current password after SDK confirms success
+                pendingNewTerminalPassword?.let { newPwd ->
+                    currentTerminalPassword = newPwd
+                    Log.i(TAG, "✅ Terminal password updated in memory after reset")
+    
+                    // TODO: send newPwd to your backend/server and store it securely
+                    // IMPORTANT: guide says future logins must use the updated password
+                }
+            } else {
+                Log.e(TAG, "❌ Password reset failed: $err")
+            }
+    
+            pendingNewTerminalPassword = null
+        }
+    
+        override suspend fun onPasswordReset(
+            pwdRule: String,
+            callback: suspend (newPassword: String) -> Unit
+        ) {
+            Log.w(TAG, "🔐 SDK requested password reset. Rule=$pwdRule")
+    
+            // For now, use a fixed strong password that likely matches policy.
+            // (You can later replace this with UI input from Flutter.)
+            val newPwd = "Abcd@12345!"
+    
+            pendingNewTerminalPassword = newPwd
+            callback(newPwd) // SDK waits max ~20s (per guide)
+        }
+    }
+
+    private fun generateStrongPassword(length: Int = 14): String {
+        val upper   = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+        val lower   = "abcdefghijkmnpqrstuvwxyz"
+        val digits  = "23456789"
+        val symbols = "@#\$%&*_-!"
+        val all     = upper + lower + digits + symbols
+        val r       = SecureRandom()
+        val chars   = CharArray(length)
+        chars[0] = upper[r.nextInt(upper.length)]
+        chars[1] = lower[r.nextInt(lower.length)]
+        chars[2] = digits[r.nextInt(digits.length)]
+        chars[3] = symbols[r.nextInt(symbols.length)]
+        for (i in 4 until length) chars[i] = all[r.nextInt(all.length)]
+        for (i in chars.indices) {
+            val j = r.nextInt(chars.size); val t = chars[i]; chars[i] = chars[j]; chars[j] = t
+        }
+        return String(chars)
+    }
+
+    // ─── Helpers ─────────────────────────────────────────────────────────────
+
+    private fun generateCurn(): String =
+        (System.currentTimeMillis() % 10_000_000).toString().padStart(7, '0')
+}
