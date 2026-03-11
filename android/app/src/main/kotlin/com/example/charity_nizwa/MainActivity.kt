@@ -57,8 +57,8 @@ class MainActivity : FlutterActivity() {
         private const val SSL_PIN_PROD = "sha256/w065fLW+9dBuGHirUR6drF5N2kVf65AzoW/8b62UsnY="
 
         // ← Replace these with the real credentials Bank Nizwa gave you
-        private const val TERMINAL_USERNAME = "3000036410"
-        private const val TERMINAL_PASSWORD = "fHWBsA"
+        private const val TERMINAL_USERNAME = "3000036332"
+        private const val TERMINAL_PASSWORD = "CRedo@@129"
     }
 
     private val gson  = Gson()
