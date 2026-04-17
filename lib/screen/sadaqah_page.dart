@@ -141,21 +141,7 @@ Future<void> _configurePaymentSdk() async {
 
 
 
-Future<void> _resetSdkSession() async {
-  final ok = await PaymentSdkBridge.resetLoginSession();
-
-  if (!mounted) return;
-
-  ScaffoldMessenger.of(context).showSnackBar(
-    SnackBar(
-      content: Text(
-        ok
-            ? 'SDK login session reset. Try payment again.'
-            : 'Failed to reset SDK login session.',
-      ),
-    ),
-  );
-}
+ 
 
 
 
@@ -434,11 +420,7 @@ Widget _build720x1280Canvas(BuildContext context) {
             const SizedBox(height: 26),
 
 
-
-            ElevatedButton(
-  onPressed: _resetSdkSession,
-  child: const Text('Reset SDK Session'),
-),
+ 
 
             // Center dial (ONLY this rebuilds with animation ticks)
             AnimatedBuilder(
@@ -561,8 +543,7 @@ Future<void> _payAndDonate(double amountOmr) async {
       
 
       // Get kiosk number
-      final kioskNumberStr = await LocalStorageService.getKioskNumber();
-      final kioskId = int.tryParse(kioskNumberStr ?? '');
+      final kioskId = (await LocalStorageService.getKioskNumber())?.trim();
 
     
 
@@ -587,17 +568,30 @@ Future<void> _payAndDonate(double amountOmr) async {
       
 
         // Create donation record using your existing model structure
-        final donation = Donation(
-          id: kioskId.toString(),
-          amount: amountOmr,
-          timestamp: DateTime.now(),
-          location: donationLocation,
-          responseCode: 'SUCCESS',
-          responseMessage: 'Payment successful',
-        );
+        if (kioskId != null && kioskId.isNotEmpty) {
+          final donation = Donation(
+            id: kioskId,
+            amount: amountOmr,
+            timestamp: DateTime.now(),
+            location: donationLocation,
+            transactionId: result.transactionId,
+            rrn: result.rrn,
+            approvalCode: result.approvalCode,
+            cardType: result.cardType,
+            cardNumber: result.cardNumber,
+            terminalId: result.terminalId,
+            responseCode: result.responseCode ?? '00',
+            responseMessage: result.responseMessage ?? 'Payment successful',
+          );
 
-        // Save donation using your existing provider
-        await ref.read(donationsProvider.notifier).addDonation(ref, donation);
+          try {
+            await ref.read(donationsProvider.notifier).addDonation(ref, donation);
+          } catch (e) {
+            debugPrint('⚠️ Donation sync failed after successful payment: $e');
+          }
+        } else {
+          debugPrint('⚠️ Skipping donation sync because kiosk number is not configured');
+        }
 
         // Show success dialog
         if (mounted) {
@@ -622,16 +616,10 @@ Future<void> _payAndDonate(double amountOmr) async {
         _resetAmountControls();
         
       } else {
-        // Payment failed - save failed transaction record
-        final donation = Donation(
-          id: kioskId.toString(),
-          amount: amountOmr,
-          timestamp: DateTime.now(),
-          responseCode: 'FAILED',
-          responseMessage: result.errorMessage ?? 'Payment failed',
+        debugPrint(
+          '⚠️ Payment failed before donation sync: '
+          '${result.errorCode ?? 'UNKNOWN'} ${result.errorMessage ?? 'Payment failed'}',
         );
-
-        await ref.read(donationsProvider.notifier).addDonation(ref, donation);
 
         if (mounted) {
           _showResultDialog(

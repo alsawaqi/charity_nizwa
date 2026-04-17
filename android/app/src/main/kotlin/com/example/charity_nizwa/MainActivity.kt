@@ -41,6 +41,10 @@ class MainActivity : FlutterActivity() {
         private const val EXTRA_APP_NAME        = "app_name"
         private const val EXTRA_TRANS_STATUS    = "transStatus"
 
+        private const val PREFS_NAME              = "bank_nizwa_sdk"
+        private const val PREF_TERMINAL_PASSWORD  = "terminal_password"
+        private const val DEFAULT_PASSWORD_LENGTH = 12
+
         private const val PAYMENT_REQUEST_CODE = 1001
 
         private const val ENABLE_DEBUG_LOGS = true
@@ -57,8 +61,8 @@ class MainActivity : FlutterActivity() {
         private const val SSL_PIN_PROD = "sha256/w065fLW+9dBuGHirUR6drF5N2kVf65AzoW/8b62UsnY="
 
         // ← Replace these with the real credentials Bank Nizwa gave you
-        private const val TERMINAL_USERNAME = "3000036332"
-        private const val TERMINAL_PASSWORD = "CRedo@@129"
+        private const val TERMINAL_USERNAME = "3000036410"
+        private const val TERMINAL_PASSWORD = "yQVBie"
     }
 
     private val gson  = Gson()
@@ -76,6 +80,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        currentTerminalPassword = loadStoredTerminalPassword()
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
             .setMethodCallHandler { call, result ->
@@ -109,6 +114,7 @@ class MainActivity : FlutterActivity() {
         tipsBaisa: Int,
         result: MethodChannel.Result
     ) {
+            currentTerminalPassword = loadStoredTerminalPassword()
             val curnNo          = generateCurn()
             val transactionType = if (tipsBaisa > 0) TRANSACTION_SALE_WITH_TIP else TRANSACTION_PURCHASE
 
@@ -329,6 +335,7 @@ class MainActivity : FlutterActivity() {
                 // ✅ Only update current password after SDK confirms success
                 pendingNewTerminalPassword?.let { newPwd ->
                     currentTerminalPassword = newPwd
+                    persistTerminalPassword(newPwd)
                     Log.i(TAG, "✅ Terminal password updated in memory after reset")
     
                     // TODO: send newPwd to your backend/server and store it securely
@@ -349,7 +356,7 @@ class MainActivity : FlutterActivity() {
     
             // For now, use a fixed strong password that likely matches policy.
             // (You can later replace this with UI input from Flutter.)
-            val newPwd = "Abcd@12345!"
+            val newPwd = generateStrongPassword(pwdRule)
     
             pendingNewTerminalPassword = newPwd
             callback(newPwd) // SDK waits max ~20s (per guide)
@@ -376,6 +383,87 @@ class MainActivity : FlutterActivity() {
     }
 
     // ─── Helpers ─────────────────────────────────────────────────────────────
+
+    private fun generateStrongPassword(pwdRule: String): String {
+        val policy = parsePasswordPolicy(pwdRule)
+        val upper   = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+        val lower   = "abcdefghijkmnpqrstuvwxyz"
+        val digits  = "23456789"
+        val symbols = "@#\$%&*_-!"
+        val all     = upper + lower + digits + symbols
+        val random  = SecureRandom()
+        val chars   = mutableListOf<Char>()
+
+        repeat(policy.minUppercase) { chars += upper[random.nextInt(upper.length)] }
+        repeat(policy.minLowercase) { chars += lower[random.nextInt(lower.length)] }
+        repeat(policy.minDigits) { chars += digits[random.nextInt(digits.length)] }
+        repeat(policy.minSymbols) { chars += symbols[random.nextInt(symbols.length)] }
+
+        while (chars.size < policy.minLength) {
+            chars += all[random.nextInt(all.length)]
+        }
+
+        for (i in chars.lastIndex downTo 1) {
+            val j = random.nextInt(i + 1)
+            val t = chars[i]
+            chars[i] = chars[j]
+            chars[j] = t
+        }
+
+        return chars.joinToString("")
+    }
+
+    private data class PasswordPolicy(
+        val minLength: Int,
+        val minUppercase: Int,
+        val minLowercase: Int,
+        val minDigits: Int,
+        val minSymbols: Int
+    )
+
+    private fun parsePasswordPolicy(pwdRule: String): PasswordPolicy {
+        val minUppercase = readRuleCount(pwdRule, """at least\s+(\d+)\s+uppercase""", 2)
+        val minLowercase = readRuleCount(pwdRule, """at least\s+(\d+)\s+lowercase""", 2)
+        val minDigits = readRuleCount(pwdRule, """at least\s+(\d+)\s+(?:digit|number)""", 2)
+        val minSymbols = readRuleCount(pwdRule, """at least\s+(\d+)\s+(?:special|symbol)""", 2)
+        val requestedLength = readRuleCount(
+            pwdRule,
+            """(?:minimum|min)\s+length(?:\s+of)?\s+(\d+)""",
+            readRuleCount(pwdRule, """at least\s+(\d+)\s+characters""", DEFAULT_PASSWORD_LENGTH)
+        )
+        val minLength = maxOf(requestedLength, minUppercase + minLowercase + minDigits + minSymbols)
+
+        return PasswordPolicy(
+            minLength = minLength,
+            minUppercase = minUppercase,
+            minLowercase = minLowercase,
+            minDigits = minDigits,
+            minSymbols = minSymbols
+        )
+    }
+
+    private fun readRuleCount(pwdRule: String, pattern: String, defaultValue: Int): Int =
+        Regex(pattern, RegexOption.IGNORE_CASE)
+            .find(pwdRule)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.toIntOrNull()
+            ?: defaultValue
+
+    private fun loadStoredTerminalPassword(): String {
+        val storedPassword = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getString(PREF_TERMINAL_PASSWORD, TERMINAL_PASSWORD)
+            ?.trim()
+
+        return if (storedPassword.isNullOrEmpty()) TERMINAL_PASSWORD else storedPassword
+    }
+
+    private fun persistTerminalPassword(password: String) {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putString(PREF_TERMINAL_PASSWORD, password)
+            .apply()
+    }
 
     private fun generateCurn(): String =
         (System.currentTimeMillis() % 10_000_000).toString().padStart(7, '0')
