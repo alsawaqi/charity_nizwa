@@ -418,10 +418,7 @@ Widget _build720x1280Canvas(BuildContext context) {
             ),
 
             const SizedBox(height: 26),
-
-
  
-
             // Center dial (ONLY this rebuilds with animation ticks)
             AnimatedBuilder(
               animation: Listenable.merge([_sparkleCtrl, _pulseCtrl]),
@@ -556,6 +553,8 @@ Future<void> _payAndDonate(double amountOmr) async {
         tipsBaisa: 0, // No tips for donations
       );
 
+      
+
       // Close loading dialog
       if (mounted) {
         Navigator.of(context).pop();
@@ -631,6 +630,10 @@ Future<void> _payAndDonate(double amountOmr) async {
         _resetAmountControls();
       }
       
+         
+       
+
+
     } catch (e) {
       debugPrint('❌ Payment error: $e');
       
