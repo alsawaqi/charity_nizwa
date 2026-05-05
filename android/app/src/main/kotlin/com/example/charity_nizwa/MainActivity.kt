@@ -24,6 +24,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.SecureRandom
 
 class MainActivity : FlutterActivity() {
@@ -36,14 +38,18 @@ class MainActivity : FlutterActivity() {
         private const val METHOD_GET_SDK_STATUS      = "GET_SDK_STATUS"
         private const val METHOD_PAYMENT             = "PAYMENT"
         private const val METHOD_RESET_LOGIN_SESSION = "RESET_LOGIN_SESSION"
+        private const val METHOD_SET_TERMINAL_CREDENTIALS = "SET_TERMINAL_CREDENTIALS"
 
         private const val EXTRA_PAYMENT_REQUEST = "payment_request"
         private const val EXTRA_APP_NAME        = "app_name"
         private const val EXTRA_TRANS_STATUS    = "transStatus"
 
-        private const val PREFS_NAME              = "bank_nizwa_sdk"
-        private const val PREF_TERMINAL_PASSWORD  = "terminal_password"
-        private const val DEFAULT_PASSWORD_LENGTH = 12
+        private const val PREFS_NAME               = "bank_nizwa_sdk"
+        private const val PREF_API_BASE_URL        = "api_base_url"
+        private const val PREF_BANK_DEVICE_CODE    = "bank_device_code"
+        private const val PREF_TERMINAL_USERNAME   = "terminal_username"
+        private const val PREF_TERMINAL_PASSWORD   = "terminal_password"
+        private const val DEFAULT_PASSWORD_LENGTH  = 12
 
         private const val PAYMENT_REQUEST_CODE = 1001
 
@@ -61,8 +67,8 @@ class MainActivity : FlutterActivity() {
         private const val SSL_PIN_PROD = "sha256/w065fLW+9dBuGHirUR6drF5N2kVf65AzoW/8b62UsnY="
 
         // ← Replace these with the real credentials Bank Nizwa gave you
-        private const val TERMINAL_USERNAME = "3000036410"
-        private const val TERMINAL_PASSWORD = "yQVBie"
+        private const val EMPTY_TERMINAL_USERNAME = ""
+        private const val EMPTY_TERMINAL_PASSWORD = ""
     }
 
     private val gson  = Gson()
@@ -72,7 +78,10 @@ class MainActivity : FlutterActivity() {
     @Volatile private var sdkInitDone     = false
     @Volatile private var sdkInitInFlight = false
     @Volatile private var sslPinsApplied  = false
-    @Volatile private var currentTerminalPassword: String = TERMINAL_PASSWORD
+    @Volatile private var currentApiBaseUrl: String = ""
+    @Volatile private var currentBankDeviceCode: String = ""
+    @Volatile private var currentTerminalUsername: String = EMPTY_TERMINAL_USERNAME
+    @Volatile private var currentTerminalPassword: String = EMPTY_TERMINAL_PASSWORD
 
     private var pendingResult: MethodChannel.Result? = null
 
@@ -80,6 +89,9 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        currentApiBaseUrl = loadStoredApiBaseUrl()
+        currentBankDeviceCode = loadStoredBankDeviceCode()
+        currentTerminalUsername = loadStoredTerminalUsername()
         currentTerminalPassword = loadStoredTerminalPassword()
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
@@ -89,6 +101,7 @@ class MainActivity : FlutterActivity() {
                     METHOD_GET_SDK_STATUS      -> handleGetSdkStatus(result)
                     METHOD_PAYMENT             -> handlePayment(call, result)
                     METHOD_RESET_LOGIN_SESSION -> handleResetLoginSession(result)
+                    METHOD_SET_TERMINAL_CREDENTIALS -> handleSetTerminalCredentials(call, result)
                     else                       -> result.notImplemented()
                 }
             }
@@ -114,12 +127,19 @@ class MainActivity : FlutterActivity() {
         tipsBaisa: Int,
         result: MethodChannel.Result
     ) {
+            currentTerminalUsername = loadStoredTerminalUsername()
             currentTerminalPassword = loadStoredTerminalPassword()
+
+            if (currentTerminalUsername.isBlank() || currentTerminalPassword.isBlank()) {
+                result.error("MISSING_CREDENTIALS", "Terminal credentials are not configured", null)
+                return
+            }
+
             val curnNo          = generateCurn()
             val transactionType = if (tipsBaisa > 0) TRANSACTION_SALE_WITH_TIP else TRANSACTION_PURCHASE
 
             val paymentRequest = hashMapOf<String, Any>(
-                "user_name"       to TERMINAL_USERNAME,
+                "user_name"       to currentTerminalUsername,
                 "pass_wd"         to currentTerminalPassword,
                 "transactionType" to transactionType,
                 "amount"          to amountBaisa.toString(),
@@ -203,7 +223,47 @@ class MainActivity : FlutterActivity() {
         result.success(
             mapOf(
                 "initialized"    to (sdkInitDone && checkSDKInit()),
-                "sslPinsApplied" to sslPinsApplied
+                "sslPinsApplied" to sslPinsApplied,
+                "hasCredentials" to (currentTerminalUsername.isNotBlank() && currentTerminalPassword.isNotBlank())
+            )
+        )
+    }
+
+    private fun handleSetTerminalCredentials(call: MethodCall, result: MethodChannel.Result) {
+        val apiBaseUrl = call.argument<String>("apiBaseUrl")?.trim().orEmpty()
+        val deviceCode = call.argument<String>("deviceCode")?.trim()?.uppercase().orEmpty()
+        val username = call.argument<String>("username")?.trim().orEmpty()
+        val password = call.argument<String>("password")?.trim().orEmpty()
+        val forceRefresh = call.argument<Boolean>("forceRefresh") == true
+
+        if (username.isBlank() || password.isBlank()) {
+            result.error("INVALID_CREDENTIALS", "Username and password are required", null)
+            return
+        }
+
+        if (apiBaseUrl.isNotBlank()) {
+            currentApiBaseUrl = apiBaseUrl
+            persistApiBaseUrl(apiBaseUrl)
+        }
+
+        if (deviceCode.isNotBlank()) {
+            currentBankDeviceCode = deviceCode
+            persistBankDeviceCode(deviceCode)
+        }
+
+        currentTerminalUsername = username
+        currentTerminalPassword = password
+        persistTerminalUsername(username)
+        persistTerminalPassword(password)
+        Log.i(TAG, "Stored terminal credentials from API bridge")
+
+        result.success(
+            mapOf(
+                "ok" to true,
+                "deviceCode" to currentBankDeviceCode,
+                "username" to currentTerminalUsername,
+                "passwordSource" to "api",
+                "forceRefresh" to forceRefresh
             )
         )
     }
@@ -211,14 +271,10 @@ class MainActivity : FlutterActivity() {
     private fun handleResetLoginSession(result: MethodChannel.Result) {
         scope.launch {
             try {
-                val (ok, err) = ensureSdkInitialized()
-                if (!ok) {
-                    result.error("SDK_NOT_READY", err ?: "SDK not initialized", null)
-                    return@launch
-                }
                 withContext(Dispatchers.IO) { resetLoginSession() }
-                sdkInitDone    = false
-                sslPinsApplied = false
+                sdkInitDone     = false
+                sdkInitInFlight = false
+                sslPinsApplied  = false
                 result.success(mapOf("ok" to true, "message" to "Login session reset"))
             } catch (e: Exception) {
                 Log.e(TAG, "resetLoginSession failed", e)
@@ -238,6 +294,11 @@ class MainActivity : FlutterActivity() {
 
         if (amount <= 0) {
             result.error("INVALID_AMOUNT", "Amount must be greater than 0", null)
+            return
+        }
+
+        if (currentTerminalUsername.isBlank() || currentTerminalPassword.isBlank()) {
+            result.error("MISSING_CREDENTIALS", "Terminal credentials are not configured", null)
             return
         }
 
@@ -334,12 +395,18 @@ class MainActivity : FlutterActivity() {
             if (status) {
                 // ✅ Only update current password after SDK confirms success
                 pendingNewTerminalPassword?.let { newPwd ->
+                    val previousPassword = currentTerminalPassword
+                    val syncedToBackend = syncPasswordResetToBackend(previousPassword, newPwd)
+
                     currentTerminalPassword = newPwd
                     persistTerminalPassword(newPwd)
                     Log.i(TAG, "✅ Terminal password updated in memory after reset")
     
-                    // TODO: send newPwd to your backend/server and store it securely
-                    // IMPORTANT: guide says future logins must use the updated password
+                    if (syncedToBackend) {
+                        Log.i(TAG, "Bank Nizwa password reset synced to Laravel")
+                    } else {
+                        Log.e(TAG, "Bank Nizwa password reset was not synced to Laravel")
+                    }
                 }
             } else {
                 Log.e(TAG, "❌ Password reset failed: $err")
@@ -360,6 +427,60 @@ class MainActivity : FlutterActivity() {
     
             pendingNewTerminalPassword = newPwd
             callback(newPwd) // SDK waits max ~20s (per guide)
+        }
+    }
+
+    private suspend fun syncPasswordResetToBackend(
+        previousPassword: String,
+        newPassword: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        val apiBaseUrl = currentApiBaseUrl.ifBlank { loadStoredApiBaseUrl() }
+        val deviceCode = currentBankDeviceCode.ifBlank { loadStoredBankDeviceCode() }
+        val username = currentTerminalUsername.ifBlank { loadStoredTerminalUsername() }
+
+        if (apiBaseUrl.isBlank() || deviceCode.isBlank() || username.isBlank()) {
+            Log.e(TAG, "Cannot sync password reset: missing apiBaseUrl/deviceCode/username")
+            return@withContext false
+        }
+
+        val endpoint = "${normalizeApiBaseUrl(apiBaseUrl)}/api/device-banks/password"
+        val body = gson.toJson(
+            mapOf(
+                "device_code" to deviceCode,
+                "username" to username,
+                "current_password" to previousPassword,
+                "new_password" to newPassword
+            )
+        )
+
+        var connection: HttpURLConnection? = null
+        return@withContext try {
+            connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 10_000
+                readTimeout = 10_000
+                doOutput = true
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+
+            connection.outputStream.use { stream ->
+                stream.write(body.toByteArray(Charsets.UTF_8))
+            }
+
+            val responseCode = connection.responseCode
+            if (responseCode in 200..299) {
+                true
+            } else {
+                val errorBody = connection.errorStream?.bufferedReader()?.use { it.readText() }
+                Log.e(TAG, "Password sync failed: HTTP $responseCode $errorBody")
+                false
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Password sync request failed", e)
+            false
+        } finally {
+            connection?.disconnect()
         }
     }
 
@@ -450,12 +571,61 @@ class MainActivity : FlutterActivity() {
             ?.toIntOrNull()
             ?: defaultValue
 
-    private fun loadStoredTerminalPassword(): String {
-        val storedPassword = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-            .getString(PREF_TERMINAL_PASSWORD, TERMINAL_PASSWORD)
+    private fun normalizeApiBaseUrl(apiBaseUrl: String): String =
+        apiBaseUrl.trim().trimEnd('/')
+
+    private fun loadStoredApiBaseUrl(): String {
+        val storedApiBaseUrl = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getString(PREF_API_BASE_URL, "")
             ?.trim()
 
-        return if (storedPassword.isNullOrEmpty()) TERMINAL_PASSWORD else storedPassword
+        return storedApiBaseUrl.orEmpty()
+    }
+
+    private fun loadStoredBankDeviceCode(): String {
+        val storedDeviceCode = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getString(PREF_BANK_DEVICE_CODE, "")
+            ?.trim()
+            ?.uppercase()
+
+        return storedDeviceCode.orEmpty()
+    }
+
+    private fun loadStoredTerminalPassword(): String {
+        val storedPassword = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getString(PREF_TERMINAL_PASSWORD, EMPTY_TERMINAL_PASSWORD)
+            ?.trim()
+
+        return if (storedPassword.isNullOrEmpty()) EMPTY_TERMINAL_PASSWORD else storedPassword
+    }
+
+    private fun loadStoredTerminalUsername(): String {
+        val storedUsername = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getString(PREF_TERMINAL_USERNAME, EMPTY_TERMINAL_USERNAME)
+            ?.trim()
+
+        return if (storedUsername.isNullOrEmpty()) EMPTY_TERMINAL_USERNAME else storedUsername
+    }
+
+    private fun persistApiBaseUrl(apiBaseUrl: String) {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putString(PREF_API_BASE_URL, normalizeApiBaseUrl(apiBaseUrl))
+            .apply()
+    }
+
+    private fun persistBankDeviceCode(deviceCode: String) {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putString(PREF_BANK_DEVICE_CODE, deviceCode.trim().uppercase())
+            .apply()
+    }
+
+    private fun persistTerminalUsername(username: String) {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putString(PREF_TERMINAL_USERNAME, username)
+            .apply()
     }
 
     private fun persistTerminalPassword(password: String) {

@@ -4,13 +4,14 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../config/app_config.dart';
 import '../models/donation.dart';
 import '../providers/donation_providers.dart';
+import '../services/bank_device_service.dart';
 import '../services/payment_sdk_bridge.dart';
 import '../services/local_storage_service.dart';
- 
+
 import 'package:permission_handler/permission_handler.dart';
- 
 
 /// ----------------- PAGE -----------------
 class SadaqahPage extends ConsumerStatefulWidget {
@@ -29,6 +30,16 @@ class _SadaqahPageState extends ConsumerState<SadaqahPage>
 
   int _stepIndex = 0; // 0 => 0.5, 1 => 1, ..., 39 => 39
   bool _isPaying = false; // prevent double-tap + show loading
+  bool _sdkReady = false;
+  bool _bankDeviceReady = false;
+  Timer? _heartbeatTimer;
+  Timer? _resultDialogTimer;
+  BuildContext? _loadingDialogContext;
+  bool _loadingDialogVisible = false;
+  bool _resultDialogVisible = false;
+  final TextEditingController _deviceCodeController = TextEditingController();
+  final FocusNode _deviceCodeFocusNode = FocusNode();
+  final BankDeviceService _bankDeviceService = const BankDeviceService();
 
   static const int _minIndex = 0;
   static const int _maxIndex = 39;
@@ -39,20 +50,17 @@ class _SadaqahPageState extends ConsumerState<SadaqahPage>
   double _dragAccumulator = 0.0;
   static const double _pixelsPerStep = 22; // feel free to tweak
 
+  late final AnimationController _sparkleCtrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 900),
+  );
 
-late final AnimationController _sparkleCtrl = AnimationController(
-  vsync: this,
-  duration: const Duration(milliseconds: 900),
-);
-
-late final AnimationController _pulseCtrl = AnimationController(
-  vsync: this,
-  duration: const Duration(seconds: 2),
-  lowerBound: 0.0,
-  upperBound: 1.0,
-);
-
-  
+  late final AnimationController _pulseCtrl = AnimationController(
+    vsync: this,
+    duration: const Duration(seconds: 2),
+    lowerBound: 0.0,
+    upperBound: 1.0,
+  );
 
   bool _dragging = false;
 
@@ -79,71 +87,307 @@ late final AnimationController _pulseCtrl = AnimationController(
     return _currentOmr.toInt().toString();
   }
 
-@override
-void initState() {
-  super.initState();
+  @override
+  void initState() {
+    super.initState();
 
-  debugPrint("🟢 SadaqahPage initState");
+    debugPrint("🟢 SadaqahPage initState");
 
-  WidgetsBinding.instance.addPostFrameCallback((_) {
-    debugPrint("🟢 first frame rendered");
-    _requestStorageThenConfigureSdk();
-  });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      debugPrint("🟢 first frame rendered");
+      _bootstrapBankDeviceSetup();
+    });
 
-  // heartbeat every 2 seconds
-  Timer.periodic(const Duration(seconds: 2), (_) {
-    debugPrint("❤️ UI heartbeat: mounted=$mounted");
-  });
+    // heartbeat every 2 seconds
+    _heartbeatTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      debugPrint("❤️ UI heartbeat: mounted=$mounted");
+    });
 
-  _sparkleCtrl.repeat();
-  _pulseCtrl.repeat(reverse: true);
-}
-
-/// Request storage permission then configure SDK (required by Bank Nizwa SDK, per sample app)
-Future<void> _requestStorageThenConfigureSdk() async {
-  final status = await Permission.storage.request();
-  if (!status.isGranted) {
-    debugPrint('⚠️ Storage permission not granted; SDK may fail to init');
-  }
-  await _configurePaymentSdk();
-}
-
-/// Configure the Payment SDK
-Future<void> _configurePaymentSdk() async {
-  // Optional: don’t re-configure if already initialized
-  final already = await PaymentSdkBridge.isInitialized();
-  if (already) {
-    debugPrint('✅ SDK already initialized');
-    return;
+    _sparkleCtrl.repeat();
+    _pulseCtrl.repeat(reverse: true);
   }
 
-  final isConfigured = await PaymentSdkBridge.configure();
-
-  if (isConfigured) {
-    debugPrint('✅ Payment SDK configured successfully');
-    return;
+  /// Request storage permission then configure SDK (required by Bank Nizwa SDK, per sample app)
+  Future<void> _bootstrapBankDeviceSetup() async {
+    final status = await Permission.storage.request();
+    if (!status.isGranted) {
+      debugPrint('⚠️ Storage permission not granted; SDK may fail to init');
+    }
+    final activated = await _ensureBankDeviceActivation();
+    if (!activated) return;
+    await _configurePaymentSdk();
+    final initialized = await PaymentSdkBridge.isInitialized();
+    if (mounted) {
+      setState(() => _sdkReady = initialized);
+    }
   }
 
-  debugPrint('⚠️ Payment SDK configuration failed - payments may not work');
+  /// Configure the Payment SDK
+  Future<void> _configurePaymentSdk() async {
+    // Optional: don’t re-configure if already initialized
+    final already = await PaymentSdkBridge.isInitialized();
+    if (already) {
+      debugPrint('✅ SDK already initialized');
+      return;
+    }
 
-  if (!mounted) return;
+    final isConfigured = await PaymentSdkBridge.configure();
 
-  // ✅ Safe: doesn’t throw if messenger not ready
-  final messenger = ScaffoldMessenger.maybeOf(context);
-  messenger?.showSnackBar(
-    const SnackBar(
-      content: Text('Payment system initialization failed'),
-      backgroundColor: Colors.orange,
-      duration: Duration(seconds: 3),
-    ),
-  );
-}
+    if (isConfigured) {
+      debugPrint('✅ Payment SDK configured successfully');
+      return;
+    }
 
+    debugPrint('⚠️ Payment SDK configuration failed - payments may not work');
 
+    if (!mounted) return;
 
- 
+    // ✅ Safe: doesn’t throw if messenger not ready
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger?.showSnackBar(
+      const SnackBar(
+        content: Text('Payment system initialization failed'),
+        backgroundColor: Colors.orange,
+        duration: Duration(seconds: 3),
+      ),
+    );
+  }
 
+  Future<bool> _ensureBankDeviceActivation({bool forcePrompt = false}) async {
+    String? deviceCode = forcePrompt
+        ? null
+        : (await LocalStorageService.getBankDeviceCode())?.trim();
 
+    while (mounted) {
+      if (deviceCode == null || deviceCode.isEmpty) {
+        final enteredCode = await _promptForDeviceCode();
+        if (enteredCode == null || enteredCode.trim().isEmpty) {
+          return false;
+        }
+
+        deviceCode = enteredCode.trim().toUpperCase();
+      }
+
+      try {
+        final credentials = await _bankDeviceService.resolveCredentials(
+          deviceCode,
+        );
+        final synced = await PaymentSdkBridge.setTerminalCredentials(
+          apiBaseUrl: AppConfig.apiBaseUrl,
+          deviceCode: credentials.deviceCode,
+          username: credentials.username,
+          password: credentials.password,
+          forceRefresh: true,
+        );
+
+        if (!synced) {
+          throw Exception('Failed to store terminal credentials on device.');
+        }
+
+        await LocalStorageService.saveBankDeviceCode(credentials.deviceCode);
+
+        if (mounted) {
+          setState(() => _bankDeviceReady = true);
+        }
+
+        return true;
+      } catch (error) {
+        await LocalStorageService.clearBankDeviceCode();
+
+        if (!mounted) return false;
+
+        final messenger = ScaffoldMessenger.maybeOf(context);
+        messenger?.showSnackBar(
+          SnackBar(
+            content: Text('Activation failed: ${_readableErrorMessage(error)}'),
+            backgroundColor: Colors.redAccent,
+            duration: const Duration(seconds: 3),
+          ),
+        );
+
+        deviceCode = null;
+      }
+    }
+
+    return false;
+  }
+
+  Future<String?> _promptForDeviceCode() async {
+    final initialCode =
+        (await LocalStorageService.getBankDeviceCode())?.trim() ?? '';
+    if (!mounted) return null;
+    _deviceCodeController
+      ..text = initialCode
+      ..selection = TextSelection.collapsed(offset: initialCode.length);
+
+    final result = await showDialog<String>(
+      context: context,
+      useRootNavigator: true,
+      barrierDismissible: false,
+      builder: (dialogContext) {
+        void closeDialog([String? value]) {
+          _deviceCodeFocusNode.unfocus();
+          FocusManager.instance.primaryFocus?.unfocus();
+          Future<void>.delayed(Duration.zero, () {
+            if (!dialogContext.mounted) return;
+            final navigator = Navigator.of(dialogContext, rootNavigator: true);
+            if (navigator.canPop()) {
+              navigator.pop(value);
+            }
+          });
+        }
+
+        return AlertDialog(
+          title: const Text('Enter Device Code'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Enter the activation code generated from the admin dashboard to load the Bank Nizwa credentials for this device.',
+                ),
+                const SizedBox(height: 16),
+                TextField(
+                  controller: _deviceCodeController,
+                  focusNode: _deviceCodeFocusNode,
+                  textCapitalization: TextCapitalization.characters,
+                  decoration: const InputDecoration(
+                    labelText: 'Device code',
+                    hintText: 'BNZ-XXXXXXXX',
+                    border: OutlineInputBorder(),
+                  ),
+                  autofocus: true,
+                  textInputAction: TextInputAction.done,
+                  onSubmitted: (value) => closeDialog(value),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => closeDialog(),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () => closeDialog(_deviceCodeController.text),
+              child: const Text('Continue'),
+            ),
+          ],
+        );
+      },
+    );
+
+    _deviceCodeFocusNode.unfocus();
+    return result;
+  }
+
+  String _readableErrorMessage(Object error) {
+    final message = error.toString().replaceFirst('Exception: ', '').trim();
+    return message.isEmpty ? 'Please try again.' : message;
+  }
+
+  String _paymentFailureMessage(PaymentResult result) {
+    final raw = result.rawData ?? const <String, dynamic>{};
+    final values = <String?>[
+      result.errorMessage,
+      result.responseMessage,
+      raw['message']?.toString(),
+      raw['response_description']?.toString(),
+      raw['responseDescription']?.toString(),
+      result.errorCode,
+    ];
+
+    return values
+        .whereType<String>()
+        .map((value) => value.trim())
+        .firstWhere(
+          (value) => value.isNotEmpty,
+          orElse: () => 'Payment failed',
+        );
+  }
+
+  bool _isBankAccountLockedMessage(String message) {
+    final normalized = message.toLowerCase();
+    return normalized.contains('account is locked') ||
+        normalized.contains('account locked') ||
+        (normalized.contains('locked') &&
+            (normalized.contains('account') ||
+                normalized.contains('forget') ||
+                normalized.contains('reset')));
+  }
+
+  Future<void> _resetBankLoginSessionAfterLock() async {
+    final reset = await PaymentSdkBridge.resetLoginSession();
+
+    if (mounted) {
+      setState(() {
+        _sdkReady = false;
+        _bankDeviceReady = false;
+      });
+    }
+
+    final deviceCode = (await LocalStorageService.getBankDeviceCode())?.trim();
+    if (deviceCode != null && deviceCode.isNotEmpty) {
+      try {
+        final credentials = await _bankDeviceService.resolveCredentials(
+          deviceCode,
+        );
+        final synced = await PaymentSdkBridge.setTerminalCredentials(
+          apiBaseUrl: AppConfig.apiBaseUrl,
+          deviceCode: credentials.deviceCode,
+          username: credentials.username,
+          password: credentials.password,
+          forceRefresh: true,
+        );
+
+        if (synced && mounted) {
+          setState(() => _bankDeviceReady = true);
+        }
+      } catch (error) {
+        debugPrint(
+          'Failed to re-sync Bank Nizwa credentials after reset: $error',
+        );
+      }
+    }
+
+    if (!mounted) return;
+
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger?.showSnackBar(
+      SnackBar(
+        content: Text(
+          reset
+              ? 'Bank Nizwa login session reset. Please retry the payment.'
+              : 'Could not reset Bank Nizwa login session. Ask Bank Nizwa to unlock/reset the UAT user.',
+        ),
+        backgroundColor: reset ? Colors.orange : Colors.redAccent,
+        duration: const Duration(seconds: 4),
+      ),
+    );
+  }
+
+  Future<bool> _ensurePaymentReady() async {
+    if (_bankDeviceReady && _sdkReady) {
+      return true;
+    }
+
+    if (!_bankDeviceReady) {
+      final activated = await _ensureBankDeviceActivation();
+      if (!activated) {
+        return false;
+      }
+    }
+
+    await _configurePaymentSdk();
+    final initialized = await PaymentSdkBridge.isInitialized();
+
+    if (mounted) {
+      setState(() => _sdkReady = initialized);
+    }
+
+    return initialized;
+  }
 
   void _onSliderStart() {
     // First time user touches the slider → hide slider hint, show dial tap hint
@@ -193,7 +437,215 @@ Future<void> _configurePaymentSdk() async {
     _dragAccumulator = 0;
   }
 
+  bool _showLoadingDialogSafely() {
+    if (!mounted || _loadingDialogVisible) return true;
+
+    _loadingDialogVisible = true;
+
+    unawaited(
+      showDialog<void>(
+        context: context,
+        useRootNavigator: true,
+        barrierDismissible: false,
+        barrierColor: Colors.black.withOpacity(0.6),
+        builder: (dialogContext) {
+          _loadingDialogContext = dialogContext;
+
+          return Center(
+            child: Container(
+              padding: const EdgeInsets.all(24),
+              margin: const EdgeInsets.symmetric(horizontal: 40),
+              decoration: BoxDecoration(
+                color: const Color(0xFF1E1F23),
+                borderRadius: BorderRadius.circular(24),
+                boxShadow: const [
+                  BoxShadow(
+                    color: Colors.black54,
+                    blurRadius: 24,
+                    offset: Offset(0, 12),
+                  ),
+                ],
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SizedBox(
+                    height: 56,
+                    width: 56,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 4,
+                      valueColor: const AlwaysStoppedAnimation<Color>(
+                        Color(0xFF1EF17F),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  const Text(
+                    'Processing your donation...',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 16,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ).whenComplete(() {
+        _loadingDialogContext = null;
+        _loadingDialogVisible = false;
+      }),
+    );
+
+    return true;
+  }
+
+  void _dismissLoadingDialogSafely() {
+    if (!_loadingDialogVisible) return;
+
+    final dialogContext = _loadingDialogContext;
+    _loadingDialogContext = null;
+    _loadingDialogVisible = false;
+
+    if (dialogContext == null) return;
+
+    final navigator = Navigator.of(dialogContext, rootNavigator: true);
+    if (navigator.canPop()) {
+      navigator.pop();
+    }
+  }
+
+  bool _showResultDialogSafely({
+    required bool success,
+    required double omrAmount,
+    String? errorMessage,
+  }) {
+    if (!mounted || _resultDialogVisible) return true;
+
+    _resultDialogVisible = true;
+    _resultDialogTimer?.cancel();
+    _resultDialogTimer = Timer(const Duration(seconds: 3), () {
+      if (!mounted || !_resultDialogVisible) return;
+
+      final navigator = Navigator.of(context, rootNavigator: true);
+      if (navigator.canPop()) {
+        navigator.pop();
+      }
+    });
+
+    unawaited(
+      showGeneralDialog<void>(
+        context: context,
+        useRootNavigator: true,
+        barrierDismissible: true,
+        barrierLabel: 'Donation result',
+        barrierColor: Colors.black.withOpacity(0.7),
+        transitionDuration: const Duration(milliseconds: 350),
+        pageBuilder: (ctx, a1, a2) => const SizedBox.shrink(),
+        transitionBuilder: (ctx, animation, secondaryAnimation, child) {
+          final curved = CurvedAnimation(
+            parent: animation,
+            curve: Curves.easeOutBack,
+          );
+
+          return FadeTransition(
+            opacity: curved,
+            child: ScaleTransition(
+              scale: curved,
+              child: Center(
+                child: Container(
+                  padding: const EdgeInsets.all(24),
+                  margin: const EdgeInsets.symmetric(horizontal: 32),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF1E1F23),
+                    borderRadius: BorderRadius.circular(24),
+                    boxShadow: const [
+                      BoxShadow(
+                        color: Colors.black54,
+                        blurRadius: 24,
+                        offset: Offset(0, 12),
+                      ),
+                    ],
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        success
+                            ? Icons.check_circle_rounded
+                            : Icons.error_rounded,
+                        size: 64,
+                        color: success
+                            ? const Color(0xFF1EF17F)
+                            : Colors.redAccent,
+                      ),
+                      const SizedBox(height: 16),
+                      Text(
+                        success ? 'Thank you!' : 'Something went wrong',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.w800,
+                          fontSize: 22,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        success
+                            ? 'Your donation of OMR ${omrAmount.toStringAsFixed(3)} has been received.'
+                            : (errorMessage ??
+                                  'Please try again or contact support.'),
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          color: Colors.white.withOpacity(0.85),
+                          fontSize: 16,
+                          height: 1.4,
+                        ),
+                      ),
+                      const SizedBox(height: 20),
+                      ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF1EF17F),
+                          foregroundColor: Colors.black,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 32,
+                            vertical: 12,
+                          ),
+                        ),
+                        onPressed: () => Navigator.of(ctx).pop(),
+                        child: const Text(
+                          'Close',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 16,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ).whenComplete(() {
+        _resultDialogTimer?.cancel();
+        _resultDialogTimer = null;
+        _resultDialogVisible = false;
+      }),
+    );
+
+    return true;
+  }
+
   void _showLoadingDialog() {
+    if (_showLoadingDialogSafely()) return;
+
     showDialog(
       context: context,
       barrierDismissible: false,
@@ -250,6 +702,14 @@ Future<void> _configurePaymentSdk() async {
     required double omrAmount,
     String? errorMessage,
   }) {
+    if (_showResultDialogSafely(
+      success: success,
+      omrAmount: omrAmount,
+      errorMessage: errorMessage,
+    )) {
+      return;
+    }
+
     // 1) Show the dialog
     showGeneralDialog(
       context: context,
@@ -308,7 +768,8 @@ Future<void> _configurePaymentSdk() async {
                     Text(
                       success
                           ? 'Your donation of OMR ${omrAmount.toStringAsFixed(3)} has been received.'
-                          : (errorMessage ?? 'Please try again or contact support.'),
+                          : (errorMessage ??
+                                'Please try again or contact support.'),
                       textAlign: TextAlign.center,
                       style: TextStyle(
                         color: Colors.white.withOpacity(0.85),
@@ -366,183 +827,251 @@ Future<void> _configurePaymentSdk() async {
     return 'Baisa / بيسة';
   }
 
-Widget _build720x1280Canvas(BuildContext context) {
-  return Stack(
-    children: [
-      // background
-      const Positioned.fill(
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: Color.fromARGB(255, 48, 48, 47),
+  Widget _build720x1280Canvas(BuildContext context) {
+    return Stack(
+      children: [
+        // background
+        const Positioned.fill(
+          child: DecoratedBox(
+            decoration: BoxDecoration(color: Color.fromARGB(255, 48, 48, 47)),
           ),
         ),
-      ),
 
-      // MAIN CONTENT (no scrolling)
-      Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
-        child: Column(
-          children: [
-            // Logo
-            Image.asset(
-              'assets/logos/mithqal.png',
-              height: 60,
-              fit: BoxFit.contain,
-            ),
+        // MAIN CONTENT (no scrolling)
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
+          child: Column(
+            children: [
+              // Logo
+              Image.asset(
+                'assets/logos/mithqal.png',
+                height: 60,
+                fit: BoxFit.contain,
+              ),
 
-            const SizedBox(height: 10),
-            Divider(color: Colors.white.withOpacity(.15), height: 1),
-            const SizedBox(height: 18),
+              const SizedBox(height: 10),
+              Divider(color: Colors.white.withOpacity(.15), height: 1),
+              const SizedBox(height: 18),
 
-            // Title
-            Text(
-              'Sadaqah / صدقة',
-              textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.headlineLarge?.copyWith(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: .2,
-                  ),
-            ),
-
-            const Spacer(),
-
-            // Top quick 0.100
-            _QuickCircle(
-              diameter: 200,
-              innerColor: const Color(0xFF1EF17F),
-              value: '0.100',
-              sub: 'Baisa / بيسة',
-              activeTextColor: Colors.black.withOpacity(.85),
-              onTap: () => _payAndDonate(0.100),
-            ),
-
-            const SizedBox(height: 26),
- 
-            // Center dial (ONLY this rebuilds with animation ticks)
-            AnimatedBuilder(
-              animation: Listenable.merge([_sparkleCtrl, _pulseCtrl]),
-              builder: (context, _) {
-                return _DialWithSparkles(
-                  diameter: 270,
-                  valueText: _amountLabel,
-                  subtitle: _dialSubtitle,
-                  dragging: _dragging,
-                  sliderActive: _sliderActive,
-                  progress: _sparkleCtrl.value,
-                  pulse: _pulseCtrl.value,
-                  showTapHint: _dialTapHintVisible,
-                  onTap: _onDialTap,
-                  onDragStart: _onDialDragStart,
-                  onDragUpdate: (dy) {
-                    _dragAccumulator += dy;
-
-                    while (_dragAccumulator <= -_pixelsPerStep &&
-                        _stepIndex < _maxIndex) {
-                      _dragAccumulator += _pixelsPerStep;
-                      _stepIndex++;
-                    }
-                    while (_dragAccumulator >= _pixelsPerStep &&
-                        _stepIndex > _minIndex) {
-                      _dragAccumulator -= _pixelsPerStep;
-                      _stepIndex--;
-                    }
-                    setState(() {});
-                  },
-                  onDragEnd: _stopSparkles,
-                );
-              },
-            ),
-
-            const SizedBox(height: 26),
-
-            // Bottom quick 1.000
-            _QuickCircle(
-              diameter: 200,
-              innerColor: const Color(0xFF1EF17F),
-              value: '1.000',
-              sub: 'Riyal / ريال',
-              activeTextColor: Colors.black.withOpacity(.85),
-              onTap: () => _payAndDonate(1.000),
-            ),
-
-            const Spacer(),
-
-            Divider(
-              color: Colors.white.withOpacity(0.15),
-              height: 1,
-              thickness: 5,
-            ),
-            const SizedBox(height: 12),
-
-            // Sponsors
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                Image.asset('assets/logos/siraj.png', height: 48),
-                const Spacer(),
-                Text(
-                  'Powered by',
-                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        color: Colors.white.withOpacity(.9),
-                        fontWeight: FontWeight.w600,
-                        fontSize: 18,
-                      ),
+              // Title
+              Text(
+                'Sadaqah / صدقة',
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.headlineLarge?.copyWith(
+                  color: Colors.white,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: .2,
                 ),
-                const Spacer(),
-                Image.asset('assets/logos/sohar.png', height: 48),
-              ],
-            ),
+              ),
 
-            const SizedBox(height: 10),
-          ],
-        ),
-      ),
+              const Spacer(),
 
-      // SLIDER (fixed position)
-      Positioned(
-        right: 28,
-        top: 360,
-        child: SizedBox(
-          height: 560,
-          width: 90,
-          child: _AmountSlider(
-            minIndex: _minIndex,
-            maxIndex: _maxIndex,
-            currentIndex: _stepIndex,
-            onIndexChanged: (newIndex) {
-              setState(() {
-                _stepIndex = newIndex.clamp(_minIndex, _maxIndex);
-              });
-            },
-            onSlideStart: _onSliderStart,
-            onSlideEnd: _onSliderEnd,
-            showHint: _sliderHintVisible,
+              // Top quick 0.100
+              _QuickCircle(
+                diameter: 200,
+                innerColor: const Color(0xFF1EF17F),
+                value: '0.100',
+                sub: 'Baisa / بيسة',
+                activeTextColor: Colors.black.withOpacity(.85),
+                onTap: () => _payAndDonate(0.100),
+              ),
+
+              const SizedBox(height: 26),
+
+              // Center dial (ONLY this rebuilds with animation ticks)
+              AnimatedBuilder(
+                animation: Listenable.merge([_sparkleCtrl, _pulseCtrl]),
+                builder: (context, _) {
+                  return _DialWithSparkles(
+                    diameter: 270,
+                    valueText: _amountLabel,
+                    subtitle: _dialSubtitle,
+                    dragging: _dragging,
+                    sliderActive: _sliderActive,
+                    progress: _sparkleCtrl.value,
+                    pulse: _pulseCtrl.value,
+                    showTapHint: _dialTapHintVisible,
+                    onTap: _onDialTap,
+                    onDragStart: _onDialDragStart,
+                    onDragUpdate: (dy) {
+                      _dragAccumulator += dy;
+
+                      while (_dragAccumulator <= -_pixelsPerStep &&
+                          _stepIndex < _maxIndex) {
+                        _dragAccumulator += _pixelsPerStep;
+                        _stepIndex++;
+                      }
+                      while (_dragAccumulator >= _pixelsPerStep &&
+                          _stepIndex > _minIndex) {
+                        _dragAccumulator -= _pixelsPerStep;
+                        _stepIndex--;
+                      }
+                      setState(() {});
+                    },
+                    onDragEnd: _stopSparkles,
+                  );
+                },
+              ),
+
+              const SizedBox(height: 26),
+
+              // Bottom quick 1.000
+              _QuickCircle(
+                diameter: 200,
+                innerColor: const Color(0xFF1EF17F),
+                value: '1.000',
+                sub: 'Riyal / ريال',
+                activeTextColor: Colors.black.withOpacity(.85),
+                onTap: () => _payAndDonate(1.000),
+              ),
+
+              const Spacer(),
+
+              Divider(
+                color: Colors.white.withOpacity(0.15),
+                height: 1,
+                thickness: 5,
+              ),
+              const SizedBox(height: 12),
+
+              // Sponsors
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Image.asset('assets/logos/siraj.png', height: 48),
+                  const Spacer(),
+                  Text(
+                    'Powered by',
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: Colors.white.withOpacity(.9),
+                      fontWeight: FontWeight.w600,
+                      fontSize: 18,
+                    ),
+                  ),
+                  const Spacer(),
+                  Image.asset('assets/logos/sohar.png', height: 48),
+                ],
+              ),
+
+              const SizedBox(height: 10),
+            ],
           ),
         ),
+
+        // SLIDER (fixed position)
+        Positioned(
+          right: 28,
+          top: 360,
+          child: SizedBox(
+            height: 560,
+            width: 90,
+            child: _AmountSlider(
+              minIndex: _minIndex,
+              maxIndex: _maxIndex,
+              currentIndex: _stepIndex,
+              onIndexChanged: (newIndex) {
+                setState(() {
+                  _stepIndex = newIndex.clamp(_minIndex, _maxIndex);
+                });
+              },
+              onSlideStart: _onSliderStart,
+              onSlideEnd: _onSliderEnd,
+              showHint: _sliderHintVisible,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Map<String, dynamic> _bankNizwaReceiptFromResult(
+    PaymentResult result, {
+    required String status,
+    required String message,
+  }) {
+    final receipt = <String, dynamic>{};
+    result.rawData?.forEach((key, value) {
+      receipt[key.toString()] = value;
+    });
+
+    receipt.putIfAbsent('status', () => status == 'success');
+    receipt.putIfAbsent('message', () => message);
+    receipt['_charity_status'] = status;
+
+    return receipt;
+  }
+
+  Future<void> _syncBankNizwaPaymentResult({
+    required String? deviceIdentifier,
+    required double amountOmr,
+    required PaymentResult result,
+    required String status,
+    required String message,
+  }) async {
+    if (deviceIdentifier == null || deviceIdentifier.isEmpty) {
+      debugPrint(
+        'âš ï¸ Skipping Bank Nizwa sync because device code is not configured',
+      );
+      return;
+    }
+
+    final donation = Donation(
+      id: deviceIdentifier,
+      amount: amountOmr,
+      timestamp: DateTime.now(),
+      transactionId: result.transactionId,
+      rrn: result.rrn,
+      approvalCode: result.approvalCode,
+      cardType: result.cardType,
+      cardNumber: result.cardNumber,
+      terminalId: result.terminalId,
+      responseCode: result.responseCode,
+      responseMessage: result.responseMessage ?? message,
+      status: status,
+      receipt: _bankNizwaReceiptFromResult(
+        result,
+        status: status,
+        message: message,
       ),
-    ],
-  );
-}
+    );
 
-
+    try {
+      await ref.read(donationsProvider.notifier).addDonation(ref, donation);
+    } catch (error) {
+      debugPrint('âš ï¸ Bank Nizwa donation sync failed: $error');
+    }
+  }
 
   /// Process payment and save donation
-Future<void> _payAndDonate(double amountOmr) async {
+  Future<void> _payAndDonate(double amountOmr) async {
     if (_isPaying) return;
+
+    final ready = await _ensurePaymentReady();
+    if (!ready) {
+      if (mounted) {
+        final messenger = ScaffoldMessenger.maybeOf(context);
+        messenger?.showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Device activation is required before taking payments.',
+            ),
+            backgroundColor: Colors.orange,
+            duration: Duration(seconds: 3),
+          ),
+        );
+      }
+      return;
+    }
 
     setState(() => _isPaying = true);
     _showLoadingDialog();
 
     try {
       // Get location for donation record
-      
-      
 
-      // Get kiosk number
-      final kioskId = (await LocalStorageService.getKioskNumber())?.trim();
-
-    
+      final deviceIdentifier =
+          (await LocalStorageService.getBankDeviceCode())?.trim() ??
+          (await LocalStorageService.getKioskNumber())?.trim();
 
       // Convert OMR to Baisa for payment
       final amountBaisa = (amountOmr * 1000).round();
@@ -553,23 +1082,17 @@ Future<void> _payAndDonate(double amountOmr) async {
         tipsBaisa: 0, // No tips for donations
       );
 
-      
-
-      // Close loading dialog
-      if (mounted) {
-        Navigator.of(context).pop();
-      }
+      _dismissLoadingDialogSafely();
 
       // Handle payment result
       if (result.isSuccess) {
         // Convert Position to DonationLocation if available
         DonationLocation? donationLocation;
-      
 
         // Create donation record using your existing model structure
-        if (kioskId != null && kioskId.isNotEmpty) {
+        if (deviceIdentifier != null && deviceIdentifier.isNotEmpty) {
           final donation = Donation(
-            id: kioskId,
+            id: deviceIdentifier,
             amount: amountOmr,
             timestamp: DateTime.now(),
             location: donationLocation,
@@ -581,29 +1104,43 @@ Future<void> _payAndDonate(double amountOmr) async {
             terminalId: result.terminalId,
             responseCode: result.responseCode ?? '00',
             responseMessage: result.responseMessage ?? 'Payment successful',
+            status: 'success',
+            receipt: _bankNizwaReceiptFromResult(
+              result,
+              status: 'success',
+              message: result.responseMessage ?? 'Payment successful',
+            ),
           );
 
           try {
-            await ref.read(donationsProvider.notifier).addDonation(ref, donation);
+            await ref
+                .read(donationsProvider.notifier)
+                .addDonation(ref, donation);
           } catch (e) {
             debugPrint('⚠️ Donation sync failed after successful payment: $e');
           }
         } else {
-          debugPrint('⚠️ Skipping donation sync because kiosk number is not configured');
+          debugPrint(
+            '⚠️ Skipping donation sync because kiosk number is not configured',
+          );
         }
 
         // Show success dialog
         if (mounted) {
-          _showResultDialog(
-            success: true,
-            omrAmount: amountOmr,
-          );
+          _showResultDialog(success: true, omrAmount: amountOmr);
         }
 
         // Reset amount controls after short delay
         Future.delayed(const Duration(seconds: 2), _resetAmountControls);
-        
       } else if (result.isCancelled) {
+        await _syncBankNizwaPaymentResult(
+          deviceIdentifier: deviceIdentifier,
+          amountOmr: amountOmr,
+          result: result,
+          status: 'Cancelled',
+          message: 'Payment was cancelled',
+        );
+
         // User cancelled - show message
         if (mounted) {
           _showResultDialog(
@@ -613,33 +1150,46 @@ Future<void> _payAndDonate(double amountOmr) async {
           );
         }
         _resetAmountControls();
-        
       } else {
+        final failureMessage = _paymentFailureMessage(result);
         debugPrint(
           '⚠️ Payment failed before donation sync: '
-          '${result.errorCode ?? 'UNKNOWN'} ${result.errorMessage ?? 'Payment failed'}',
+          '${result.errorCode ?? 'UNKNOWN'} $failureMessage',
+        );
+
+        final isLockedAccount = _isBankAccountLockedMessage(failureMessage);
+        if (isLockedAccount) {
+          await _resetBankLoginSessionAfterLock();
+        }
+
+        await _syncBankNizwaPaymentResult(
+          deviceIdentifier: deviceIdentifier,
+          amountOmr: amountOmr,
+          result: result,
+          status: 'fail',
+          message: failureMessage,
         );
 
         if (mounted) {
           _showResultDialog(
             success: false,
             omrAmount: amountOmr,
-            errorMessage: result.errorMessage ?? 'Payment failed',
+            errorMessage: isLockedAccount
+                ? 'Bank Nizwa account is locked. I reset the local SDK session; retry once. If it still shows locked, Bank Nizwa must unlock/reset the UAT user.'
+                : failureMessage,
           );
         }
         _resetAmountControls();
       }
-      
-         
-       
-
-
     } catch (e) {
+      final errorMessage = _readableErrorMessage(e);
+      final isLockedAccount = _isBankAccountLockedMessage(errorMessage);
       debugPrint('❌ Payment error: $e');
-      
-      // Close loading dialog if still showing
-      if (mounted && Navigator.canPop(context)) {
-        Navigator.of(context).pop();
+
+      _dismissLoadingDialogSafely();
+
+      if (isLockedAccount) {
+        await _resetBankLoginSessionAfterLock();
       }
 
       // Show error dialog
@@ -647,11 +1197,12 @@ Future<void> _payAndDonate(double amountOmr) async {
         _showResultDialog(
           success: false,
           omrAmount: amountOmr,
-          errorMessage: 'An unexpected error occurred: $e',
+          errorMessage: isLockedAccount
+              ? 'Bank Nizwa account is locked. I reset the local SDK session; retry once. If it still shows locked, Bank Nizwa must unlock/reset the UAT user.'
+              : 'An unexpected error occurred: $errorMessage',
         );
       }
       _resetAmountControls();
-      
     } finally {
       if (mounted) {
         setState(() => _isPaying = false);
@@ -661,38 +1212,39 @@ Future<void> _payAndDonate(double amountOmr) async {
 
   @override
   void dispose() {
+    _heartbeatTimer?.cancel();
+    _resultDialogTimer?.cancel();
+    _deviceCodeFocusNode.dispose();
+    _deviceCodeController.dispose();
     _sparkleCtrl.dispose();
     _pulseCtrl.dispose();
     super.dispose();
   }
 
+  @override
+  Widget build(BuildContext context) {
+    const designW = 720.0;
+    const designH = 1280.0;
 
-@override
-Widget build(BuildContext context) {
-  const designW = 720.0;
-  const designH = 1280.0;
-
-  return Scaffold(
-    // Match your canvas background so letterbox edges look seamless
-    backgroundColor: const Color.fromARGB(255, 48, 48, 47),
-    body: SafeArea(
-      // If this is a kiosk with no notch, you can remove SafeArea completely.
-      child: Center(
-        child: FittedBox(
-          fit: BoxFit.contain,         // ✅ scales up/down to ANY screen
-          alignment: Alignment.center,  // ✅ centers properly
-          child: SizedBox(
-            width: designW,
-            height: designH,
-            child: _build720x1280Canvas(context),
+    return Scaffold(
+      // Match your canvas background so letterbox edges look seamless
+      backgroundColor: const Color.fromARGB(255, 48, 48, 47),
+      body: SafeArea(
+        // If this is a kiosk with no notch, you can remove SafeArea completely.
+        child: Center(
+          child: FittedBox(
+            fit: BoxFit.contain, // ✅ scales up/down to ANY screen
+            alignment: Alignment.center, // ✅ centers properly
+            child: SizedBox(
+              width: designW,
+              height: designH,
+              child: _build720x1280Canvas(context),
+            ),
           ),
         ),
       ),
-    ),
-  );
-}
-
- 
+    );
+  }
 }
 
 /// ----------------- WIDGETS -----------------
@@ -775,7 +1327,8 @@ class _QuickCircle extends StatelessWidget {
                   children: [
                     Text(
                       value,
-                      style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                      style: Theme.of(context).textTheme.headlineSmall
+                          ?.copyWith(
                             color: activeTextColor,
                             fontWeight: FontWeight.w900,
                             fontSize: 42,
@@ -785,10 +1338,10 @@ class _QuickCircle extends StatelessWidget {
                     Text(
                       sub,
                       style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                            color: activeTextColor.withOpacity(.8),
-                            fontWeight: FontWeight.w700,
-                            fontSize: 15,
-                          ),
+                        color: activeTextColor.withOpacity(.8),
+                        fontWeight: FontWeight.w700,
+                        fontSize: 15,
+                      ),
                     ),
                   ],
                 ),
@@ -891,8 +1444,12 @@ class _DialWithSparkles extends StatelessWidget {
                       ),
                     ],
                     border: Border.all(
-                      color: const Color.fromARGB(255, 129, 201, 133)
-                          .withOpacity(0.9),
+                      color: const Color.fromARGB(
+                        255,
+                        129,
+                        201,
+                        133,
+                      ).withOpacity(0.9),
                       width: 8,
                     ),
                   ),
@@ -905,9 +1462,7 @@ class _DialWithSparkles extends StatelessWidget {
                     children: [
                       Text(
                         valueText,
-                        style: Theme.of(context)
-                            .textTheme
-                            .displaySmall
+                        style: Theme.of(context).textTheme.displaySmall
                             ?.copyWith(
                               color: Colors.black87,
                               fontWeight: FontWeight.w900,
@@ -917,12 +1472,12 @@ class _DialWithSparkles extends StatelessWidget {
                       ),
                       Text(
                         subtitle,
-                        style:
-                            Theme.of(context).textTheme.titleMedium?.copyWith(
-                                  color: Colors.black.withOpacity(.75),
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 22,
-                                ),
+                        style: Theme.of(context).textTheme.titleMedium
+                            ?.copyWith(
+                              color: Colors.black.withOpacity(.75),
+                              fontWeight: FontWeight.w700,
+                              fontSize: 22,
+                            ),
                       ),
                     ],
                   ),
@@ -1056,25 +1611,25 @@ class _AmountSliderState extends State<_AmountSlider>
 
   void _updateFromLocalOffset(Offset localPosition, double height) {
     final totalSteps = (widget.maxIndex - widget.minIndex).toDouble().clamp(
-          1.0,
-          double.infinity,
-        );
+      1.0,
+      double.infinity,
+    );
 
     final double minCenter = _padding + _thumbSize / 2;
     final double maxCenter = height - _padding - _thumbSize / 2;
     final double centerRange = (maxCenter - minCenter).clamp(
-          1.0,
-          double.infinity,
-        );
+      1.0,
+      double.infinity,
+    );
 
     final double y = localPosition.dy.clamp(minCenter, maxCenter);
     final double t = (maxCenter - y) / centerRange;
 
     final double newIndexDouble = widget.minIndex + t * totalSteps;
     final int newIndex = newIndexDouble.round().clamp(
-          widget.minIndex,
-          widget.maxIndex,
-        );
+      widget.minIndex,
+      widget.maxIndex,
+    );
 
     if (newIndex != widget.currentIndex) {
       widget.onIndexChanged(newIndex);
@@ -1089,9 +1644,9 @@ class _AmountSliderState extends State<_AmountSlider>
         final double minCenter = _padding + _thumbSize / 2;
         final double maxCenter = height - _padding - _thumbSize / 2;
         final double centerRange = (maxCenter - minCenter).clamp(
-              1.0,
-              double.infinity,
-            );
+          1.0,
+          double.infinity,
+        );
 
         final double totalSteps = (widget.maxIndex - widget.minIndex)
             .toDouble()
@@ -1321,13 +1876,15 @@ class _OldSparklePainter extends CustomPainter {
         final theta = (i / count) * 2 * math.pi + progress * (1.6 + ring * 0.3);
         final jitter = (_rng.nextDouble() - .5) * 3.2;
         final pos =
-            center + Offset(math.cos(theta), math.sin(theta)) * (ringR + jitter);
+            center +
+            Offset(math.cos(theta), math.sin(theta)) * (ringR + jitter);
 
         final radius = 1.3 + _rng.nextDouble() * (ring == 0 ? 1.7 : 1.2);
         final alpha = (0.95 - ring * 0.14).clamp(0.0, 0.95);
 
-        paint.color = const Color(0xFFFFFFFF)
-            .withOpacity(alpha * (0.6 + 0.4 * progress));
+        paint.color = const Color(
+          0xFFFFFFFF,
+        ).withOpacity(alpha * (0.6 + 0.4 * progress));
 
         canvas.drawCircle(pos, radius, paint);
       }

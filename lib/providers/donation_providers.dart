@@ -17,9 +17,7 @@ final isAddingProvider = StateProvider<bool>((ref) => false);
 class DonationNotifier extends StateNotifier<AsyncValue<List<Donation>>> {
   final ApiDonation _apiDonation;
 
-  DonationNotifier(this._apiDonation) : super(const AsyncValue.loading()) {
-    fetchDonations();
-  }
+  DonationNotifier(this._apiDonation) : super(const AsyncValue.data([]));
 
   Future<void> fetchDonations() async {
     state = const AsyncValue.loading();

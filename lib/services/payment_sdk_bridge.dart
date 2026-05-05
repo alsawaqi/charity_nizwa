@@ -1,35 +1,75 @@
- import 'package:flutter/services.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
 
 /// Payment SDK Bridge Service
-/// 
+///
 /// Communicates with the native Android POS Payment SDK
 /// via MethodChannel to process donations.
 class PaymentSdkBridge {
   static const _channel = MethodChannel('charity_indent');
+  static const _setTerminalCredentialsMethod = 'SET_TERMINAL_CREDENTIALS';
 
   /// Configure the Payment SDK
-  /// 
+  ///
   /// Should be called once at app startup before any payment attempts.
   /// Returns true if configuration was successful.
   static Future<bool> configure() async {
     try {
       final result = await _channel.invokeMethod('CONFIGURE');
-      
+
       if (result is Map) {
         final ok = result['ok'] as bool? ?? false;
         final message = result['message'] as String? ?? '';
-        
+
         debugPrint('✅ Payment SDK configured: $message');
         return ok;
       }
-      
+
       return false;
     } on PlatformException catch (e) {
-      debugPrint('❌ Payment SDK configuration failed: ${e.code} - ${e.message}');
+      debugPrint(
+        '❌ Payment SDK configuration failed: ${e.code} - ${e.message}',
+      );
       return false;
     } catch (e) {
       debugPrint('❌ Payment SDK configuration error: $e');
+      return false;
+    }
+  }
+
+  static Future<bool> setTerminalCredentials({
+    required String apiBaseUrl,
+    required String deviceCode,
+    required String username,
+    required String password,
+    bool forceRefresh = false,
+  }) async {
+    try {
+      final result = await _channel
+          .invokeMethod(_setTerminalCredentialsMethod, {
+            'apiBaseUrl': apiBaseUrl,
+            'deviceCode': deviceCode,
+            'username': username,
+            'password': password,
+            'forceRefresh': forceRefresh,
+          });
+
+      if (result is Map) {
+        final ok = result['ok'] as bool? ?? false;
+        if (ok) {
+          debugPrint('✅ Terminal credentials synced to native layer');
+        }
+        return ok;
+      }
+
+      return false;
+    } on PlatformException catch (e) {
+      debugPrint(
+        '❌ Failed to sync terminal credentials: ${e.code} - ${e.message}',
+      );
+      return false;
+    } catch (e) {
+      debugPrint('❌ Unexpected credential sync error: $e');
       return false;
     }
   }
@@ -38,11 +78,11 @@ class PaymentSdkBridge {
   static Future<bool> isInitialized() async {
     try {
       final result = await _channel.invokeMethod('GET_SDK_STATUS');
-      
+
       if (result is Map) {
         return result['initialized'] as bool? ?? false;
       }
-      
+
       return false;
     } catch (e) {
       debugPrint('⚠️ Failed to check SDK status: $e');
@@ -50,8 +90,7 @@ class PaymentSdkBridge {
     }
   }
 
-
-   static Future<bool> resetLoginSession() async {
+  static Future<bool> resetLoginSession() async {
     try {
       final result = await _channel.invokeMethod('RESET_LOGIN_SESSION');
 
@@ -67,12 +106,13 @@ class PaymentSdkBridge {
       return false;
     }
   }
+
   /// Process a payment transaction
-  /// 
+  ///
   /// Parameters:
   /// - [amountBaisa]: Total amount in Baisa (e.g., 1000 = 1.000 OMR)
   /// - [tipsBaisa]: Optional tip amount in Baisa (default: 0)
-  /// 
+  ///
   /// Returns a [PaymentResult] containing transaction details.
   static Future<PaymentResult> processPayment({
     required int amountBaisa,
@@ -102,12 +142,12 @@ class PaymentSdkBridge {
       );
     } on PlatformException catch (e) {
       debugPrint('❌ Payment failed: ${e.code} - ${e.message}');
-      
+
       // Handle specific error codes
       if (e.code == 'PAYMENT_CANCELLED' || e.code == 'PAY_CANCELED') {
         return PaymentResult.cancelled();
       }
-      
+
       if (e.code == 'BUSY') {
         return PaymentResult.error(
           code: 'BUSY',
@@ -129,11 +169,8 @@ class PaymentSdkBridge {
   }
 }
 
-
-
-
 /// Payment Result Model
-/// 
+///
 /// Represents the outcome of a payment transaction.
 class PaymentResult {
   final PaymentStatus status;
@@ -175,11 +212,16 @@ class PaymentResult {
   /// Create a successful payment result
   factory PaymentResult.fromMap(Map<dynamic, dynamic> map) {
     // Determine status based on response
-    final statusStr = map['status']?.toString().toLowerCase();
+    final rawStatus = map['status'];
+    final statusStr = rawStatus?.toString().toLowerCase();
     final responseCode = map['responseCode']?.toString();
-    
+
     PaymentStatus status;
-    if (statusStr == 'success' || responseCode == '00') {
+    if (rawStatus == true ||
+        statusStr == 'true' ||
+        statusStr == 'success' ||
+        statusStr == 'successful' ||
+        responseCode == '00') {
       status = PaymentStatus.success;
     } else if (statusStr == 'cancelled' || statusStr == 'canceled') {
       status = PaymentStatus.cancelled;
@@ -202,7 +244,10 @@ class PaymentResult {
       responseCode: map['responseCode']?.toString(),
       responseMessage: map['responseMessage']?.toString(),
       errorCode: map['errorCode']?.toString(),
-      errorMessage: map['errorMessage']?.toString() ?? map['message']?.toString(),
+      errorMessage:
+          map['errorMessage']?.toString() ??
+          map['message']?.toString() ??
+          map['response_description']?.toString(),
       rawData: Map<String, dynamic>.from(map),
     );
   }
@@ -216,10 +261,7 @@ class PaymentResult {
   }
 
   /// Create an error payment result
-  factory PaymentResult.error({
-    required String code,
-    required String message,
-  }) {
+  factory PaymentResult.error({required String code, required String message}) {
     return PaymentResult(
       status: PaymentStatus.failed,
       errorCode: code,
@@ -239,20 +281,20 @@ class PaymentResult {
   /// Get amount in OMR (converts from Baisa if needed)
   double? get amountInOmr {
     if (amount == null) return null;
-    
+
     final baisa = int.tryParse(amount!);
     if (baisa == null) return null;
-    
+
     return baisa / 1000.0;
   }
 
   /// Get tip amount in OMR
   double? get tipAmountInOmr {
     if (tipAmount == null) return null;
-    
+
     final baisa = int.tryParse(tipAmount!);
     if (baisa == null) return null;
-    
+
     return baisa / 1000.0;
   }
 
@@ -264,11 +306,7 @@ class PaymentResult {
 }
 
 /// Payment Status Enum
-enum PaymentStatus {
-  success,
-  failed,
-  cancelled,
-}
+enum PaymentStatus { success, failed, cancelled }
 
 /// Extension for easier status checking
 extension PaymentStatusExtension on PaymentStatus {

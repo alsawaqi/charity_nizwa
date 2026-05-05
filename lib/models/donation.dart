@@ -1,11 +1,11 @@
 //import 'package:equatable/equatable.dart';
 
-class Donation{
+class Donation {
   final String id;
   final double amount;
   final DateTime timestamp;
   final DonationLocation? location;
-  
+
   // Transaction details from POS SDK
   final String? transactionId;
   final String? rrn; // Retrieval Reference Number
@@ -15,7 +15,9 @@ class Donation{
   final String? terminalId;
   final String? responseCode; // "00" = approved
   final String? responseMessage;
-  
+  final String? status;
+  final Map<String, dynamic>? receipt;
+
   Donation({
     required this.id,
     required this.amount,
@@ -29,6 +31,8 @@ class Donation{
     this.terminalId,
     this.responseCode,
     this.responseMessage,
+    this.status,
+    this.receipt,
   });
 
   // Convert to JSON for storage
@@ -46,15 +50,33 @@ class Donation{
       'terminalId': terminalId,
       'responseCode': responseCode,
       'responseMessage': responseMessage,
+      'status': status,
+      'receipt': receipt,
+      'latitude': location?.latitude,
+      'longitude': location?.longitude,
     };
   }
 
   // Create from JSON
   factory Donation.fromJson(Map<String, dynamic> json) {
+    final rawTimestamp =
+        json['timestamp']?.toString() ??
+        json['created_at']?.toString() ??
+        DateTime.now().toIso8601String();
+    final rawReceipt = json['receipt'] ?? json['bank_response'];
+    final rawAmount = json['amount'] ?? json['total_amount'] ?? 0;
+    final amount = rawAmount is num
+        ? rawAmount.toDouble()
+        : double.tryParse(rawAmount.toString()) ?? 0.0;
+
     return Donation(
-      id: json['id'] as String,
-      amount: (json['amount'] as num).toDouble(),
-      timestamp: DateTime.parse(json['timestamp'] as String),
+      id:
+          json['id']?.toString() ??
+          json['device_id']?.toString() ??
+          json['device_code']?.toString() ??
+          '',
+      amount: amount,
+      timestamp: DateTime.tryParse(rawTimestamp) ?? DateTime.now(),
       location: json['location'] != null
           ? DonationLocation.fromJson(json['location'] as Map<String, dynamic>)
           : null,
@@ -63,9 +85,15 @@ class Donation{
       approvalCode: json['approvalCode'] as String?,
       cardType: json['cardType'] as String?,
       cardNumber: json['cardNumber'] as String?,
-      terminalId: json['terminalId'] as String?,
-      responseCode: json['responseCode'] as String?,
-      responseMessage: json['responseMessage'] as String?,
+      terminalId:
+          json['terminalId']?.toString() ?? json['terminal_id']?.toString(),
+      responseCode:
+          json['responseCode']?.toString() ?? json['response_code']?.toString(),
+      responseMessage:
+          json['responseMessage']?.toString() ??
+          json['response_message']?.toString(),
+      status: json['status']?.toString(),
+      receipt: rawReceipt is Map ? Map<String, dynamic>.from(rawReceipt) : null,
     );
   }
 
@@ -95,16 +123,10 @@ class DonationLocation {
   final double latitude;
   final double longitude;
 
-  DonationLocation({
-    required this.latitude,
-    required this.longitude,
-  });
+  DonationLocation({required this.latitude, required this.longitude});
 
   Map<String, dynamic> toJson() {
-    return {
-      'latitude': latitude,
-      'longitude': longitude,
-    };
+    return {'latitude': latitude, 'longitude': longitude};
   }
 
   factory DonationLocation.fromJson(Map<String, dynamic> json) {

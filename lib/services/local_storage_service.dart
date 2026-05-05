@@ -3,6 +3,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 class LocalStorageService {
   static const String _kioskNumberKey = 'kiosk_number';
   static const String _terminalIdKey = 'terminal_id';
+  static const String _bankDeviceCodeKey = 'bank_device_code';
 
   static Future<void> saveKioskNumber(String number) async {
     final prefs = await SharedPreferences.getInstance();
@@ -32,5 +33,20 @@ class LocalStorageService {
   static Future<void> clearTerminalId() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_terminalIdKey);
+  }
+
+  static Future<void> saveBankDeviceCode(String deviceCode) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_bankDeviceCodeKey, deviceCode);
+  }
+
+  static Future<String?> getBankDeviceCode() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_bankDeviceCodeKey);
+  }
+
+  static Future<void> clearBankDeviceCode() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_bankDeviceCodeKey);
   }
 }
