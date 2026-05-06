@@ -1,7 +1,7 @@
 class AppConfig {
   static const String _rawApiBaseUrl = String.fromEnvironment(
     'CHARITY_API_BASE_URL',
-    defaultValue: 'http://10.0.2.2:8082',
+    defaultValue: 'https://api.mithqal.net',
   );
 
   static String get apiBaseUrl {

@@ -84,6 +84,13 @@ class MainActivity : FlutterActivity() {
     @Volatile private var currentTerminalPassword: String = EMPTY_TERMINAL_PASSWORD
 
     private var pendingResult: MethodChannel.Result? = null
+    private var pendingPaymentRequest: Map<String, Any?>? = null
+
+    private data class SdkHttpBodyCapture(
+        val body: Map<String, Any?>?,
+        val status: String,
+        val rawBody: String? = null
+    )
 
     // ─── Flutter engine / channel wiring ──────────────────────────────────────
 
@@ -156,6 +163,7 @@ class MainActivity : FlutterActivity() {
             Log.d(TAG, "Launching PaymentActivity. amount=$amountBaisa curn=$curnNo prod=$IS_PRODUCTION")
 
             pendingResult = result
+            pendingPaymentRequest = sanitizeForReceipt(paymentRequest)
 
             val intent = Intent(this, PaymentActivity::class.java).apply {
                 putExtra(EXTRA_PAYMENT_REQUEST, requestJson)
@@ -171,21 +179,45 @@ class MainActivity : FlutterActivity() {
     private fun handlePaymentResult(resultCode: Int, data: Intent?) {
         val result    = pendingResult ?: return
         pendingResult = null
+        val requestSnapshot = pendingPaymentRequest
+        pendingPaymentRequest = null
+        val sdkHttpCapture = captureBankNizwaSendBodyFromLogcat()
+        val sdkHttpSendBody = sdkHttpCapture.body
 
         val successCode = CommonConstant.ActivityResultCodes.TRANS_RESULT
 
         if (resultCode != successCode) {
-            result.error(
-                "PAYMENT_CANCELLED",
-                "Payment cancelled or failed (resultCode=$resultCode)",
-                null
+            result.success(
+                mapOf(
+                    "status" to "cancelled",
+                    "message" to "Payment cancelled or failed (resultCode=$resultCode)",
+                    "errorCode" to "PAYMENT_CANCELLED",
+                    "resultCode" to resultCode,
+                    "bank_nizwa_request" to requestSnapshot,
+                    "bank_nizwa_sdk_send_body" to sdkHttpSendBody,
+                    "bank_nizwa_sdk_send_body_capture_status" to sdkHttpCapture.status,
+                    "bank_nizwa_sdk_send_body_raw" to sdkHttpCapture.rawBody,
+                    "bank_nizwa_activity_extras" to collectIntentExtras(data)
+                )
             )
             return
         }
 
         val transStatusJson = data?.getStringExtra(EXTRA_TRANS_STATUS)
         if (transStatusJson.isNullOrBlank()) {
-            result.error("NO_TRANS_STATUS", "Missing transaction status in response", null)
+            result.success(
+                mapOf(
+                    "status" to false,
+                    "message" to "Missing transaction status in response",
+                    "errorCode" to "NO_TRANS_STATUS",
+                    "resultCode" to resultCode,
+                    "bank_nizwa_request" to requestSnapshot,
+                    "bank_nizwa_sdk_send_body" to sdkHttpSendBody,
+                    "bank_nizwa_sdk_send_body_capture_status" to sdkHttpCapture.status,
+                    "bank_nizwa_sdk_send_body_raw" to sdkHttpCapture.rawBody,
+                    "bank_nizwa_activity_extras" to collectIntentExtras(data)
+                )
+            )
             return
         }
 
@@ -194,10 +226,163 @@ class MainActivity : FlutterActivity() {
         try {
             val type: java.lang.reflect.Type = object : TypeToken<Map<String, Any?>>() {}.type
             val transactionMap: Map<String, Any?> = gson.fromJson(transStatusJson, type)
-            result.success(transactionMap)
+            val enriched = LinkedHashMap<String, Any?>()
+            enriched.putAll(transactionMap)
+            enriched["bank_nizwa_trans_status_raw"] = transStatusJson
+            enriched["bank_nizwa_request"] = requestSnapshot
+            enriched["bank_nizwa_sdk_send_body"] = sdkHttpSendBody
+            enriched["bank_nizwa_sdk_send_body_capture_status"] = sdkHttpCapture.status
+            enriched["bank_nizwa_sdk_send_body_raw"] = sdkHttpCapture.rawBody
+            enriched["bank_nizwa_activity_extras"] = collectIntentExtras(data)
+            enriched["bank_nizwa_result_code"] = resultCode
+            result.success(enriched)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to parse transStatus", e)
-            result.error("PARSE_ERROR", "Failed to parse transaction status", e.message)
+            result.success(
+                mapOf(
+                    "status" to false,
+                    "message" to "Failed to parse transaction status",
+                    "errorCode" to "PARSE_ERROR",
+                    "errorMessage" to e.message,
+                    "bank_nizwa_trans_status_raw" to transStatusJson,
+                    "bank_nizwa_request" to requestSnapshot,
+                    "bank_nizwa_sdk_send_body" to sdkHttpSendBody,
+                    "bank_nizwa_sdk_send_body_capture_status" to sdkHttpCapture.status,
+                    "bank_nizwa_sdk_send_body_raw" to sdkHttpCapture.rawBody,
+                    "bank_nizwa_activity_extras" to collectIntentExtras(data),
+                    "bank_nizwa_result_code" to resultCode
+                )
+            )
+        }
+    }
+
+    private fun collectIntentExtras(data: Intent?): Map<String, Any?> {
+        val extras = data?.extras ?: return emptyMap()
+        val collected = LinkedHashMap<String, Any?>()
+
+        for (key in extras.keySet()) {
+            val value = extras.get(key)
+            collected[key] = sanitizeValueForReceipt(key, value)
+        }
+
+        return collected
+    }
+
+    private fun captureBankNizwaSendBodyFromLogcat(): SdkHttpBodyCapture {
+        return try {
+            val logcatCommands = listOf(
+                listOf("logcat", "-d", "--pid=${android.os.Process.myPid()}", "HTTPClient:I", "*:S"),
+                listOf("logcat", "-d", "-v", "brief", "HTTPClient:I", "*:S"),
+                listOf("logcat", "-d", "-v", "brief", "-t", "4000")
+            )
+
+            var lastReadStatus = "logcat returned no matching /transactions/v3.0/send body"
+            var bodyJson: String? = null
+
+            for (command in logcatCommands) {
+                val logcat = runLogcatCommand(command)
+                if (logcat.isBlank()) {
+                    lastReadStatus = "logcat output was blank for command: ${command.joinToString(" ")}"
+                    continue
+                }
+
+                bodyJson = extractLatestBankNizwaSendBody(logcat)
+                if (bodyJson != null) {
+                    lastReadStatus = "captured from command: ${command.joinToString(" ")}"
+                    break
+                }
+            }
+
+            if (bodyJson == null) {
+                return SdkHttpBodyCapture(null, lastReadStatus)
+            }
+
+            val type: java.lang.reflect.Type = object : TypeToken<Map<String, Any?>>() {}.type
+            SdkHttpBodyCapture(
+                body = gson.fromJson<Map<String, Any?>>(bodyJson, type),
+                status = lastReadStatus,
+                rawBody = bodyJson
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not capture Bank Nizwa HTTP request body from logcat", e)
+            SdkHttpBodyCapture(null, "capture failed: ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    private fun runLogcatCommand(command: List<String>): String {
+        return ProcessBuilder(command)
+            .redirectErrorStream(true)
+            .start()
+            .inputStream
+            .bufferedReader()
+            .use { it.readText() }
+    }
+
+    private fun extractLatestBankNizwaSendBody(logcat: String): String? {
+        val lines = logcat.lineSequence().toList()
+        var requestLine = -1
+
+        for (index in lines.indices) {
+            if (
+                lines[index].contains("REQUEST:") &&
+                lines[index].contains("/transactions/v3.0/send")
+            ) {
+                requestLine = index
+            }
+        }
+
+        if (requestLine < 0) return null
+
+        var bodyStart = -1
+        for (index in requestLine until lines.size) {
+            val line = lines[index]
+            if (line.contains("BODY START")) {
+                bodyStart = index + 1
+                break
+            }
+            if (line.contains("RESPONSE:")) return null
+        }
+
+        if (bodyStart < 0) return null
+
+        val bodyLines = mutableListOf<String>()
+        for (index in bodyStart until lines.size) {
+            val line = lines[index]
+            if (line.contains("BODY END")) break
+            bodyLines.add(line.substringAfter("):", line).trim())
+        }
+
+        val body = bodyLines.joinToString("\n").trim()
+        return body.takeIf { it.startsWith("{") && it.endsWith("}") }
+    }
+
+    private fun sanitizeForReceipt(source: Map<String, Any?>): Map<String, Any?> {
+        val sanitized = LinkedHashMap<String, Any?>()
+        source.forEach { (key, value) ->
+            sanitized[key] = sanitizeValueForReceipt(key, value)
+        }
+        return sanitized
+    }
+
+    private fun sanitizeValueForReceipt(key: String, value: Any?): Any? {
+        val normalizedKey = key.lowercase()
+        if (
+            normalizedKey.contains("pass") ||
+            normalizedKey.contains("password") ||
+            normalizedKey.contains("token") ||
+            normalizedKey.contains("authorization")
+        ) {
+            return "***"
+        }
+
+        return when (value) {
+            is Map<*, *> -> value.entries.associate { entry ->
+                entry.key.toString() to sanitizeValueForReceipt(entry.key.toString(), entry.value)
+            }
+            is Iterable<*> -> value.mapIndexed { index, item ->
+                sanitizeValueForReceipt("$key[$index]", item)
+            }
+            else -> value?.toString()
         }
     }
 

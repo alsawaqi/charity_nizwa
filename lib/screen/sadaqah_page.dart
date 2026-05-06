@@ -4,14 +4,155 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:video_player/video_player.dart';
 import '../config/app_config.dart';
 import '../models/donation.dart';
 import '../providers/donation_providers.dart';
 import '../services/bank_device_service.dart';
 import '../services/payment_sdk_bridge.dart';
 import '../services/local_storage_service.dart';
+import 'dhofar_design_widgets.dart';
 
 import 'package:permission_handler/permission_handler.dart';
+
+const String donationSuccessVideoAsset = 'assets/videos/boy_thankyou.mp4';
+
+bool shouldPlayDonationSuccessVideo(String? status) =>
+    (status ?? '').trim().toUpperCase() == 'SUCCESS';
+
+class DonationSuccessVideoDialog extends StatefulWidget {
+  final String assetPath;
+  final VoidCallback? onFinished;
+
+  const DonationSuccessVideoDialog({
+    super.key,
+    this.assetPath = donationSuccessVideoAsset,
+    this.onFinished,
+  });
+
+  @override
+  State<DonationSuccessVideoDialog> createState() =>
+      _DonationSuccessVideoDialogState();
+}
+
+class _DonationSuccessVideoDialogState
+    extends State<DonationSuccessVideoDialog> {
+  late final VideoPlayerController _controller;
+  bool _initialized = false;
+  bool _failed = false;
+  bool _finishing = false;
+  Timer? _fallbackFinishTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = VideoPlayerController.asset(widget.assetPath)
+      ..setLooping(false)
+      ..addListener(_handleVideoTick);
+    _initializeAndPlay();
+  }
+
+  Future<void> _initializeAndPlay() async {
+    try {
+      await _controller.initialize();
+      await _controller.setVolume(0);
+      if (!mounted) return;
+      setState(() => _initialized = true);
+      await _controller.play();
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _failed = true);
+      _scheduleFallbackFinish();
+    }
+  }
+
+  void _handleVideoTick() {
+    if (_finishing || !_controller.value.isInitialized) return;
+    if (_controller.value.hasError) {
+      setState(() => _failed = true);
+      _scheduleFallbackFinish();
+      return;
+    }
+
+    final duration = _controller.value.duration;
+    if (duration == Duration.zero) return;
+    final remaining = duration - _controller.value.position;
+    if (remaining <= const Duration(milliseconds: 160)) {
+      _finish();
+    }
+  }
+
+  void _scheduleFallbackFinish() {
+    _fallbackFinishTimer?.cancel();
+    _fallbackFinishTimer = Timer(const Duration(milliseconds: 1800), _finish);
+  }
+
+  void _finish() {
+    if (_finishing) return;
+    _finishing = true;
+    widget.onFinished?.call();
+  }
+
+  @override
+  void dispose() {
+    _fallbackFinishTimer?.cancel();
+    _controller.removeListener(_handleVideoTick);
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.black,
+      child: SizedBox.expand(
+        child: AnimatedSwitcher(
+          duration: const Duration(milliseconds: 280),
+          child: _initialized && !_failed
+              ? _FullScreenVideo(controller: _controller)
+              : const _DonationVideoFallback(),
+        ),
+      ),
+    );
+  }
+}
+
+class _FullScreenVideo extends StatelessWidget {
+  final VideoPlayerController controller;
+
+  const _FullScreenVideo({required this.controller});
+
+  @override
+  Widget build(BuildContext context) {
+    final videoSize = controller.value.size;
+    final width = videoSize.width > 0 ? videoSize.width : 720.0;
+    final height = videoSize.height > 0 ? videoSize.height : 1520.0;
+
+    return ClipRect(
+      child: FittedBox(
+        fit: BoxFit.cover,
+        child: SizedBox(
+          width: width,
+          height: height,
+          child: VideoPlayer(controller),
+        ),
+      ),
+    );
+  }
+}
+
+class _DonationVideoFallback extends StatelessWidget {
+  const _DonationVideoFallback();
+
+  @override
+  Widget build(BuildContext context) {
+    return const Center(
+      child: CircularProgressIndicator(
+        valueColor: AlwaysStoppedAnimation<Color>(Color(0xFF1EF17F)),
+      ),
+    );
+  }
+}
 
 /// ----------------- PAGE -----------------
 class SadaqahPage extends ConsumerStatefulWidget {
@@ -22,13 +163,12 @@ class SadaqahPage extends ConsumerStatefulWidget {
 
 class _SadaqahPageState extends ConsumerState<SadaqahPage>
     with TickerProviderStateMixin {
-  // Discrete options: 0.5 OMR, then 1..39 OMR
+  // Discrete options for the main slider: 1..39 OMR.
   final List<double> _omrSteps = [
-    0.5,
     ...Iterable<double>.generate(39, (i) => (i + 1).toDouble()),
   ];
 
-  int _stepIndex = 0; // 0 => 0.5, 1 => 1, ..., 39 => 39
+  int _stepIndex = 0; // 0 => 1, 1 => 2, ..., 38 => 39
   bool _isPaying = false; // prevent double-tap + show loading
   bool _sdkReady = false;
   bool _bankDeviceReady = false;
@@ -42,7 +182,7 @@ class _SadaqahPageState extends ConsumerState<SadaqahPage>
   final BankDeviceService _bankDeviceService = const BankDeviceService();
 
   static const int _minIndex = 0;
-  static const int _maxIndex = 39;
+  static const int _maxIndex = 38;
 
   bool _sliderActive = false;
 
@@ -68,7 +208,7 @@ class _SadaqahPageState extends ConsumerState<SadaqahPage>
     if (!mounted) return;
 
     setState(() {
-      _stepIndex = _minIndex; // back to 0.500
+      _stepIndex = _minIndex; // back to 1 OMR
       _dragAccumulator = 0.0;
       _dragging = false;
     });
@@ -81,11 +221,7 @@ class _SadaqahPageState extends ConsumerState<SadaqahPage>
   double get _currentOmr => _omrSteps[_stepIndex];
   int get _currentBaisa => (_currentOmr * 1000).round();
 
-  // Shown label rules: 0.500 first, then integers (no decimals)
-  String get _amountLabel {
-    if (_stepIndex == 0) return '0.500';
-    return _currentOmr.toInt().toString();
-  }
+  String get _amountLabel => _currentOmr.toInt().toString();
 
   @override
   void initState() {
@@ -237,43 +373,403 @@ class _SadaqahPageState extends ConsumerState<SadaqahPage>
           });
         }
 
-        return AlertDialog(
-          title: const Text('Enter Device Code'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'Enter the activation code generated from the admin dashboard to load the Bank Nizwa credentials for this device.',
+        const deepGreen = Color(0xFF0F5130);
+        const brightGreen = Color(0xFF1EF17F);
+        const gold = Color(0xFFC6A04E);
+        const warmGold = Color(0xFFE8C56D);
+        const panel = Color(0xFF181B1D);
+        const panelSoft = Color(0xFF242927);
+
+        return Dialog(
+          backgroundColor: Colors.transparent,
+          insetPadding: const EdgeInsets.symmetric(horizontal: 28),
+          child: AnimatedPadding(
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOutCubic,
+            padding: EdgeInsets.only(
+              bottom: MediaQuery.of(dialogContext).viewInsets.bottom * 0.35,
+            ),
+            child: Container(
+              width: 440,
+              padding: const EdgeInsets.all(1.5),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(34),
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    warmGold.withOpacity(0.95),
+                    brightGreen.withOpacity(0.88),
+                    Colors.white.withOpacity(0.52),
+                  ],
                 ),
-                const SizedBox(height: 16),
-                TextField(
-                  controller: _deviceCodeController,
-                  focusNode: _deviceCodeFocusNode,
-                  textCapitalization: TextCapitalization.characters,
-                  decoration: const InputDecoration(
-                    labelText: 'Device code',
-                    hintText: 'BNZ-XXXXXXXX',
-                    border: OutlineInputBorder(),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withOpacity(0.58),
+                    blurRadius: 42,
+                    offset: const Offset(0, 22),
                   ),
-                  autofocus: true,
-                  textInputAction: TextInputAction.done,
-                  onSubmitted: (value) => closeDialog(value),
+                  BoxShadow(
+                    color: brightGreen.withOpacity(0.18),
+                    blurRadius: 56,
+                    spreadRadius: 7,
+                  ),
+                ],
+              ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(32),
+                child: Container(
+                  decoration: const BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [Color(0xFF222724), panel, Color(0xFF111314)],
+                    ),
+                  ),
+                  child: Stack(
+                    children: [
+                      Positioned(
+                        top: -86,
+                        right: -72,
+                        child: Container(
+                          width: 190,
+                          height: 190,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: brightGreen.withOpacity(0.12),
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        bottom: -76,
+                        left: -64,
+                        child: Container(
+                          width: 170,
+                          height: 170,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: warmGold.withOpacity(0.12),
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        top: 92,
+                        left: 24,
+                        right: 24,
+                        child: Container(
+                          height: 1,
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              colors: [
+                                Colors.transparent,
+                                Colors.white.withOpacity(0.18),
+                                Colors.transparent,
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(24, 24, 24, 20),
+                        child: SingleChildScrollView(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Row(
+                                children: [
+                                  Container(
+                                    width: 74,
+                                    height: 58,
+                                    padding: const EdgeInsets.all(8),
+                                    decoration: BoxDecoration(
+                                      color: Colors.white,
+                                      borderRadius: BorderRadius.circular(18),
+                                      boxShadow: [
+                                        BoxShadow(
+                                          color: brightGreen.withOpacity(0.22),
+                                          blurRadius: 24,
+                                          offset: const Offset(0, 10),
+                                        ),
+                                      ],
+                                    ),
+                                    child: Image.asset(
+                                      'assets/brand/mithqal_logo.png',
+                                      fit: BoxFit.contain,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 14),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 10,
+                                            vertical: 5,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: deepGreen.withOpacity(0.50),
+                                            borderRadius: BorderRadius.circular(
+                                              999,
+                                            ),
+                                            border: Border.all(
+                                              color: brightGreen.withOpacity(
+                                                0.25,
+                                              ),
+                                            ),
+                                          ),
+                                          child: const Text(
+                                            'BANK NIZWA TERMINAL',
+                                            style: TextStyle(
+                                              color: Color(0xFFEAF7EF),
+                                              fontSize: 10,
+                                              fontWeight: FontWeight.w900,
+                                              letterSpacing: 1.1,
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(height: 8),
+                                        const Text(
+                                          'Device Activation',
+                                          style: TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 24,
+                                            height: 1,
+                                            fontWeight: FontWeight.w900,
+                                            letterSpacing: -0.4,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 26),
+                              Text(
+                                'Enter the dashboard code to sync the Bank Nizwa username and password for this POS device.',
+                                style: TextStyle(
+                                  color: Colors.white.withOpacity(0.76),
+                                  fontSize: 14.5,
+                                  height: 1.45,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 18),
+                              Container(
+                                padding: const EdgeInsets.all(14),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(24),
+                                  color: panelSoft.withOpacity(0.88),
+                                  border: Border.all(
+                                    color: Colors.white.withOpacity(0.10),
+                                  ),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: Colors.black.withOpacity(0.24),
+                                      blurRadius: 18,
+                                      offset: const Offset(0, 10),
+                                    ),
+                                  ],
+                                ),
+                                child: TextField(
+                                  controller: _deviceCodeController,
+                                  focusNode: _deviceCodeFocusNode,
+                                  autofocus: true,
+                                  textCapitalization:
+                                      TextCapitalization.characters,
+                                  textInputAction: TextInputAction.done,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 22,
+                                    fontWeight: FontWeight.w900,
+                                    letterSpacing: 1.4,
+                                  ),
+                                  cursorColor: brightGreen,
+                                  decoration: InputDecoration(
+                                    labelText: 'Activation code',
+                                    hintText: 'BNZ-XXXXXXXX',
+                                    prefixIcon: Container(
+                                      margin: const EdgeInsets.only(right: 10),
+                                      decoration: const BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        gradient: LinearGradient(
+                                          colors: [brightGreen, gold],
+                                          begin: Alignment.topLeft,
+                                          end: Alignment.bottomRight,
+                                        ),
+                                      ),
+                                      child: const Icon(
+                                        Icons.key_rounded,
+                                        color: Colors.black,
+                                      ),
+                                    ),
+                                    suffixIcon: const Icon(
+                                      Icons.security_rounded,
+                                      color: warmGold,
+                                    ),
+                                    labelStyle: TextStyle(
+                                      color: Colors.white.withOpacity(0.68),
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                    hintStyle: TextStyle(
+                                      color: Colors.white.withOpacity(0.24),
+                                      fontWeight: FontWeight.w900,
+                                      letterSpacing: 1,
+                                    ),
+                                    filled: true,
+                                    fillColor: Colors.black.withOpacity(0.26),
+                                    contentPadding: const EdgeInsets.symmetric(
+                                      horizontal: 18,
+                                      vertical: 18,
+                                    ),
+                                    enabledBorder: OutlineInputBorder(
+                                      borderRadius: BorderRadius.circular(18),
+                                      borderSide: BorderSide(
+                                        color: Colors.white.withOpacity(0.10),
+                                      ),
+                                    ),
+                                    focusedBorder: OutlineInputBorder(
+                                      borderRadius: BorderRadius.circular(18),
+                                      borderSide: const BorderSide(
+                                        color: brightGreen,
+                                        width: 2,
+                                      ),
+                                    ),
+                                  ),
+                                  onSubmitted: (value) => closeDialog(value),
+                                ),
+                              ),
+                              const SizedBox(height: 16),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 13,
+                                  vertical: 11,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.white.withOpacity(0.055),
+                                  borderRadius: BorderRadius.circular(16),
+                                  border: Border.all(
+                                    color: Colors.white.withOpacity(0.08),
+                                  ),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      Icons.lock_rounded,
+                                      size: 17,
+                                      color: warmGold.withOpacity(0.95),
+                                    ),
+                                    const SizedBox(width: 9),
+                                    Expanded(
+                                      child: Text(
+                                        'After activation, this device keeps using the synced credentials for payments.',
+                                        style: TextStyle(
+                                          color: Colors.white.withOpacity(0.66),
+                                          fontSize: 12.5,
+                                          height: 1.25,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(height: 22),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: OutlinedButton(
+                                      style: OutlinedButton.styleFrom(
+                                        foregroundColor: Colors.white,
+                                        side: BorderSide(
+                                          color: Colors.white.withOpacity(0.20),
+                                        ),
+                                        shape: RoundedRectangleBorder(
+                                          borderRadius: BorderRadius.circular(
+                                            999,
+                                          ),
+                                        ),
+                                        padding: const EdgeInsets.symmetric(
+                                          vertical: 15,
+                                        ),
+                                      ),
+                                      onPressed: () => closeDialog(),
+                                      child: const Text(
+                                        'Cancel',
+                                        style: TextStyle(
+                                          fontSize: 15,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(
+                                          999,
+                                        ),
+                                        gradient: const LinearGradient(
+                                          colors: [
+                                            Color(0xFF22E47A),
+                                            Color(0xFFE8C56D),
+                                          ],
+                                        ),
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: brightGreen.withOpacity(
+                                              0.28,
+                                            ),
+                                            blurRadius: 18,
+                                            offset: const Offset(0, 10),
+                                          ),
+                                        ],
+                                      ),
+                                      child: ElevatedButton(
+                                        style: ElevatedButton.styleFrom(
+                                          backgroundColor: Colors.transparent,
+                                          foregroundColor: const Color(
+                                            0xFF102017,
+                                          ),
+                                          elevation: 0,
+                                          shadowColor: Colors.transparent,
+                                          shape: RoundedRectangleBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              999,
+                                            ),
+                                          ),
+                                          padding: const EdgeInsets.symmetric(
+                                            vertical: 15,
+                                          ),
+                                        ),
+                                        onPressed: () => closeDialog(
+                                          _deviceCodeController.text,
+                                        ),
+                                        child: const Text(
+                                          'Continue',
+                                          style: TextStyle(
+                                            fontSize: 15,
+                                            fontWeight: FontWeight.w900,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-              ],
+              ),
             ),
           ),
-          actions: [
-            TextButton(
-              onPressed: () => closeDialog(),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              onPressed: () => closeDialog(_deviceCodeController.text),
-              child: const Text('Continue'),
-            ),
-          ],
         );
       },
     );
@@ -451,48 +947,7 @@ class _SadaqahPageState extends ConsumerState<SadaqahPage>
         builder: (dialogContext) {
           _loadingDialogContext = dialogContext;
 
-          return Center(
-            child: Container(
-              padding: const EdgeInsets.all(24),
-              margin: const EdgeInsets.symmetric(horizontal: 40),
-              decoration: BoxDecoration(
-                color: const Color(0xFF1E1F23),
-                borderRadius: BorderRadius.circular(24),
-                boxShadow: const [
-                  BoxShadow(
-                    color: Colors.black54,
-                    blurRadius: 24,
-                    offset: Offset(0, 12),
-                  ),
-                ],
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  SizedBox(
-                    height: 56,
-                    width: 56,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 4,
-                      valueColor: const AlwaysStoppedAnimation<Color>(
-                        Color(0xFF1EF17F),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  const Text(
-                    'Processing your donation...',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.w600,
-                      fontSize: 16,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
+          return const Center(child: DhofarPaymentLoadingDialog());
         },
       ).whenComplete(() {
         _loadingDialogContext = null;
@@ -516,6 +971,32 @@ class _SadaqahPageState extends ConsumerState<SadaqahPage>
     if (navigator.canPop()) {
       navigator.pop();
     }
+  }
+
+  Future<void> _showDonationSuccessVideo() {
+    if (!mounted) return Future<void>.value();
+
+    return showGeneralDialog<void>(
+      context: context,
+      useRootNavigator: true,
+      barrierDismissible: false,
+      barrierLabel: 'Donation success video',
+      barrierColor: Colors.black,
+      transitionDuration: const Duration(milliseconds: 220),
+      pageBuilder: (ctx, animation, secondaryAnimation) {
+        return DonationSuccessVideoDialog(
+          onFinished: () {
+            final navigator = Navigator.of(ctx, rootNavigator: true);
+            if (navigator.canPop()) {
+              navigator.pop();
+            }
+          },
+        );
+      },
+      transitionBuilder: (ctx, animation, secondaryAnimation, child) {
+        return FadeTransition(opacity: animation, child: child);
+      },
+    );
   }
 
   bool _showResultDialogSafely({
@@ -556,78 +1037,11 @@ class _SadaqahPageState extends ConsumerState<SadaqahPage>
             child: ScaleTransition(
               scale: curved,
               child: Center(
-                child: Container(
-                  padding: const EdgeInsets.all(24),
-                  margin: const EdgeInsets.symmetric(horizontal: 32),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF1E1F23),
-                    borderRadius: BorderRadius.circular(24),
-                    boxShadow: const [
-                      BoxShadow(
-                        color: Colors.black54,
-                        blurRadius: 24,
-                        offset: Offset(0, 12),
-                      ),
-                    ],
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        success
-                            ? Icons.check_circle_rounded
-                            : Icons.error_rounded,
-                        size: 64,
-                        color: success
-                            ? const Color(0xFF1EF17F)
-                            : Colors.redAccent,
-                      ),
-                      const SizedBox(height: 16),
-                      Text(
-                        success ? 'Thank you!' : 'Something went wrong',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w800,
-                          fontSize: 22,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        success
-                            ? 'Your donation of OMR ${omrAmount.toStringAsFixed(3)} has been received.'
-                            : (errorMessage ??
-                                  'Please try again or contact support.'),
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: Colors.white.withOpacity(0.85),
-                          fontSize: 16,
-                          height: 1.4,
-                        ),
-                      ),
-                      const SizedBox(height: 20),
-                      ElevatedButton(
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFF1EF17F),
-                          foregroundColor: Colors.black,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 32,
-                            vertical: 12,
-                          ),
-                        ),
-                        onPressed: () => Navigator.of(ctx).pop(),
-                        child: const Text(
-                          'Close',
-                          style: TextStyle(
-                            fontWeight: FontWeight.w700,
-                            fontSize: 16,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
+                child: DhofarDonationResultDialog(
+                  success: success,
+                  omrAmount: omrAmount,
+                  errorMessage: errorMessage,
+                  onClose: () => Navigator.of(ctx).pop(),
                 ),
               ),
             ),
@@ -828,6 +1242,181 @@ class _SadaqahPageState extends ConsumerState<SadaqahPage>
   }
 
   Widget _build720x1280Canvas(BuildContext context) {
+    const stageWidth = 720.0;
+    const quickDiameter = 260.0;
+    const dialDiameter = 340.0;
+    const centerX = stageWidth / 2;
+
+    return Stack(
+      children: [
+        const Positioned.fill(
+          child: DecoratedBox(
+            decoration: BoxDecoration(color: Color.fromARGB(255, 48, 48, 47)),
+          ),
+        ),
+
+        Positioned(
+          top: 88,
+          left: 0,
+          right: 0,
+          child: Center(
+            child: Image.asset(
+              'assets/brand/mithqallogo.png',
+              height: 58,
+              fit: BoxFit.contain,
+            ),
+          ),
+        ),
+
+        Positioned(
+          top: 156,
+          left: 0,
+          right: 0,
+          child: Divider(color: Colors.white.withOpacity(.15), height: 1),
+        ),
+
+        Positioned(
+          top: 174,
+          left: 0,
+          right: 0,
+          child: Text(
+            'Sadaqah / صدقة',
+            textAlign: TextAlign.center,
+            style: Theme.of(context).textTheme.headlineLarge?.copyWith(
+              color: Colors.white,
+              fontWeight: FontWeight.w800,
+              letterSpacing: .2,
+              fontSize: 42,
+            ),
+          ),
+        ),
+
+        Positioned(
+          top: 240,
+          left: centerX - quickDiameter / 2,
+          child: _QuickCircle(
+            diameter: quickDiameter,
+            innerColor: const Color(0xFF1EF17F),
+            value: '5.000',
+            sub: 'Riyal / ريال',
+            activeTextColor: Colors.black.withOpacity(.85),
+            onTap: () => _payAndDonate(5.000),
+          ),
+        ),
+
+        Positioned(
+          top: 512,
+          left: centerX - dialDiameter / 2,
+          child: AnimatedBuilder(
+            animation: Listenable.merge([_sparkleCtrl, _pulseCtrl]),
+            builder: (context, _) {
+              return DhofarDialWithSparkles(
+                diameter: dialDiameter,
+                valueText: _amountLabel,
+                subtitle: _dialSubtitle,
+                dragging: _dragging,
+                sliderActive: _sliderActive,
+                progress: _sparkleCtrl.value,
+                pulse: _pulseCtrl.value,
+                showTapHint: _dialTapHintVisible,
+                onTap: _onDialTap,
+                onDragStart: _onDialDragStart,
+                onDragUpdate: (dy) {
+                  _dragAccumulator += dy;
+
+                  while (_dragAccumulator <= -_pixelsPerStep &&
+                      _stepIndex < _maxIndex) {
+                    _dragAccumulator += _pixelsPerStep;
+                    _stepIndex++;
+                  }
+                  while (_dragAccumulator >= _pixelsPerStep &&
+                      _stepIndex > _minIndex) {
+                    _dragAccumulator -= _pixelsPerStep;
+                    _stepIndex--;
+                  }
+                  setState(() {});
+                },
+                onDragEnd: _stopSparkles,
+              );
+            },
+          ),
+        ),
+
+        Positioned(
+          top: 864,
+          left: centerX - quickDiameter / 2,
+          child: _QuickCircle(
+            diameter: quickDiameter,
+            innerColor: const Color(0xFF1EF17F),
+            value: '0.100',
+            sub: 'Baisa / بيسة',
+            activeTextColor: Colors.black.withOpacity(.85),
+            onTap: () => _payAndDonate(0.100),
+          ),
+        ),
+
+        Positioned(
+          top: 1140,
+          left: 0,
+          right: 0,
+          child: Divider(
+            color: Colors.white.withOpacity(0.15),
+            height: 1,
+            thickness: 5,
+          ),
+        ),
+
+        Positioned(
+          top: 1160,
+          left: 28,
+          right: 28,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Image.asset('assets/sponsors/sirajlogo.png', height: 52),
+              const Spacer(),
+              Text(
+                'Powered by',
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  color: Colors.white.withOpacity(.9),
+                  fontWeight: FontWeight.w700,
+                  fontSize: 28,
+                ),
+              ),
+              const Spacer(),
+              Image.asset('assets/sponsors/sohar.png', height: 52),
+            ],
+          ),
+        ),
+
+        Positioned(
+          right: 55,
+          top: 388,
+          child: SizedBox(
+            height: 570,
+            width: 130,
+            child: DhofarAmountSlider(
+              minIndex: _minIndex,
+              maxIndex: _maxIndex,
+              currentIndex: _stepIndex,
+              onIndexChanged: (newIndex) {
+                setState(() {
+                  _stepIndex = newIndex.clamp(_minIndex, _maxIndex);
+                });
+              },
+              onSlideStart: _onSliderStart,
+              onSlideEnd: _onSliderEnd,
+              showHint: _sliderHintVisible,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  // Kept as a short-term fallback while matching the new fixed 720x1280 layout.
+  // ignore: unused_element
+  Widget _unusedPreviousBuild720x1280Canvas(BuildContext context) {
     return Stack(
       children: [
         // background
@@ -839,12 +1428,13 @@ class _SadaqahPageState extends ConsumerState<SadaqahPage>
 
         // MAIN CONTENT (no scrolling)
         Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
+          padding: const EdgeInsets.symmetric(horizontal: 24),
           child: Column(
             children: [
+              const SizedBox(height: 64),
               // Logo
               Image.asset(
-                'assets/logos/mithqal.png',
+                'assets/brand/mithqallogo.png',
                 height: 60,
                 fit: BoxFit.contain,
               ),
@@ -882,7 +1472,7 @@ class _SadaqahPageState extends ConsumerState<SadaqahPage>
               AnimatedBuilder(
                 animation: Listenable.merge([_sparkleCtrl, _pulseCtrl]),
                 builder: (context, _) {
-                  return _DialWithSparkles(
+                  return DhofarDialWithSparkles(
                     diameter: 270,
                     valueText: _amountLabel,
                     subtitle: _dialSubtitle,
@@ -938,7 +1528,7 @@ class _SadaqahPageState extends ConsumerState<SadaqahPage>
               Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
-                  Image.asset('assets/logos/siraj.png', height: 48),
+                  Image.asset('assets/sponsors/sirajlogo.png', height: 48),
                   const Spacer(),
                   Text(
                     'Powered by',
@@ -949,7 +1539,7 @@ class _SadaqahPageState extends ConsumerState<SadaqahPage>
                     ),
                   ),
                   const Spacer(),
-                  Image.asset('assets/logos/sohar.png', height: 48),
+                  Image.asset('assets/sponsors/sohar.png', height: 48),
                 ],
               ),
 
@@ -961,11 +1551,11 @@ class _SadaqahPageState extends ConsumerState<SadaqahPage>
         // SLIDER (fixed position)
         Positioned(
           right: 28,
-          top: 360,
+          top: 418,
           child: SizedBox(
-            height: 560,
+            height: 580,
             width: 90,
-            child: _AmountSlider(
+            child: DhofarAmountSlider(
               minIndex: _minIndex,
               maxIndex: _maxIndex,
               currentIndex: _stepIndex,
@@ -1125,13 +1715,11 @@ class _SadaqahPageState extends ConsumerState<SadaqahPage>
           );
         }
 
-        // Show success dialog
         if (mounted) {
-          _showResultDialog(success: true, omrAmount: amountOmr);
+          await _showDonationSuccessVideo();
         }
 
-        // Reset amount controls after short delay
-        Future.delayed(const Duration(seconds: 2), _resetAmountControls);
+        _resetAmountControls();
       } else if (result.isCancelled) {
         await _syncBankNizwaPaymentResult(
           deviceIdentifier: deviceIdentifier,
@@ -1227,19 +1815,15 @@ class _SadaqahPageState extends ConsumerState<SadaqahPage>
     const designH = 1280.0;
 
     return Scaffold(
-      // Match your canvas background so letterbox edges look seamless
       backgroundColor: const Color.fromARGB(255, 48, 48, 47),
-      body: SafeArea(
-        // If this is a kiosk with no notch, you can remove SafeArea completely.
-        child: Center(
-          child: FittedBox(
-            fit: BoxFit.contain, // ✅ scales up/down to ANY screen
-            alignment: Alignment.center, // ✅ centers properly
-            child: SizedBox(
-              width: designW,
-              height: designH,
-              child: _build720x1280Canvas(context),
-            ),
+      body: SizedBox.expand(
+        child: FittedBox(
+          fit: BoxFit.fill,
+          alignment: Alignment.center,
+          child: SizedBox(
+            width: designW,
+            height: designH,
+            child: _build720x1280Canvas(context),
           ),
         ),
       ),
@@ -1331,16 +1915,16 @@ class _QuickCircle extends StatelessWidget {
                           ?.copyWith(
                             color: activeTextColor,
                             fontWeight: FontWeight.w900,
-                            fontSize: 42,
+                            fontSize: diameter * 0.21,
                           ),
                     ),
-                    const SizedBox(height: 0),
+                    SizedBox(height: diameter * 0.03),
                     Text(
                       sub,
                       style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                         color: activeTextColor.withOpacity(.8),
                         fontWeight: FontWeight.w700,
-                        fontSize: 15,
+                        fontSize: diameter * 0.085,
                       ),
                     ),
                   ],
@@ -1354,6 +1938,8 @@ class _QuickCircle extends StatelessWidget {
   }
 }
 
+// Kept temporarily as a fallback while the Dhofar design widgets are verified.
+// ignore: unused_element
 class _DialWithSparkles extends StatelessWidget {
   final double diameter;
   final String valueText;
@@ -1774,27 +2360,40 @@ class _AmountSliderState extends State<_AmountSlider>
               if (widget.showHint)
                 AnimatedBuilder(
                   animation: _hintCtrl,
-                  child: const _HandCursor(),
                   builder: (context, child) {
-                    const double slideDistance = 60.0;
-                    const double startOffset = 40.0;
+                    final easedProgress = Curves.easeInOutCubic.transform(
+                      _hintCtrl.value,
+                    );
+                    final slideHintSize = math.max(_thumbSize * 1.06, 76.0);
+                    final slideHintHeight = slideHintSize * 1.2;
+                    final slideDistance = math.max(_thumbSize * 1.32, 88.0);
+                    final startOffset = (_thumbSize - slideHintHeight) / 2;
                     final double currentYOffset =
-                        startOffset - (_hintCtrl.value * slideDistance);
-
-                    double opacity = 1.0;
-                    if (_hintCtrl.value < 0.2) {
-                      opacity = _hintCtrl.value * 5;
-                    } else if (_hintCtrl.value > 0.7) {
-                      opacity = 1.0 - ((_hintCtrl.value - 0.7) * 3.3);
-                    }
-                    opacity = opacity.clamp(0.0, 1.0);
-
+                        startOffset - (easedProgress * slideDistance);
+                    final baseOpacity = _fadeInOut(
+                      _hintCtrl.value,
+                      fadeInEnd: 0.14,
+                      fadeOutStart: 0.76,
+                    );
+                    final opacity = _hintCtrl.value < 0.16
+                        ? 0.48 + baseOpacity * 0.52
+                        : baseOpacity;
                     final double thumbBaseTop = centerY - _thumbSize / 2;
+                    final hintRight =
+                        -_thumbSize / 4 + (_thumbSize - slideHintSize) / 2;
 
                     return Positioned(
-                      right: -_thumbSize / 4,
+                      right: hintRight,
                       top: thumbBaseTop + currentYOffset,
-                      child: Opacity(opacity: opacity, child: child!),
+                      child: IgnorePointer(
+                        child: Opacity(
+                          opacity: opacity,
+                          child: SlideGestureHint(
+                            progress: _hintCtrl.value,
+                            size: slideHintSize,
+                          ),
+                        ),
+                      ),
                     );
                   },
                 ),
@@ -1806,42 +2405,184 @@ class _AmountSliderState extends State<_AmountSlider>
   }
 }
 
-class _HandCursor extends StatelessWidget {
-  const _HandCursor();
+double _unitInterval(double value) => value.clamp(0.0, 1.0).toDouble();
+
+double _fadeInOut(
+  double value, {
+  double fadeInEnd = 0.18,
+  double fadeOutStart = 0.72,
+}) {
+  final t = _unitInterval(value);
+  if (t <= fadeInEnd) return (t / fadeInEnd).clamp(0.0, 1.0);
+  if (t >= fadeOutStart) {
+    return ((1.0 - t) / (1.0 - fadeOutStart)).clamp(0.0, 1.0);
+  }
+  return 1.0;
+}
+
+class SlideGestureHint extends StatelessWidget {
+  final double progress;
+  final double size;
+
+  const SlideGestureHint({
+    super.key,
+    required this.progress,
+    required this.size,
+  });
 
   @override
   Widget build(BuildContext context) {
+    final t = _unitInterval(progress);
+    final lift = Curves.easeInOutCubic.transform(t);
+    final handPress = math.sin(t * math.pi).abs();
+
+    return SizedBox(
+      width: size,
+      height: size * 1.2,
+      child: Stack(
+        alignment: Alignment.bottomCenter,
+        clipBehavior: Clip.none,
+        children: [
+          Positioned.fill(
+            child: CustomPaint(
+              painter: _SlideGestureMotionWavePainter(
+                progress: progress,
+                intensity: 0.82,
+              ),
+            ),
+          ),
+          Positioned(
+            bottom: size * (0.08 + lift * 0.16),
+            child: Transform.rotate(
+              angle: -0.18,
+              child: Transform.scale(
+                scale: 0.96 + handPress * 0.08,
+                child: _GestureHandMark(progress: progress, size: size),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SlideGestureMotionWavePainter extends CustomPainter {
+  final double progress;
+  final double intensity;
+
+  const _SlideGestureMotionWavePainter({
+    required this.progress,
+    required this.intensity,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final green = const Color(0xFF1EF17F);
+    final gold = const Color(0xFFC6A04E);
+    final cyan = const Color(0xFF4FC3F7);
+    final centerX = size.width * 0.5;
+    final bottomY = size.height * 0.82;
+    final topY = size.height * 0.16;
+
+    for (var i = 0; i < 4; i++) {
+      final phase = (progress + i * 0.18) % 1.0;
+      final y = bottomY - (bottomY - topY) * phase;
+      final opacity =
+          _fadeInOut(phase, fadeInEnd: 0.08, fadeOutStart: 0.64) * intensity;
+      if (opacity <= 0.01) continue;
+
+      final start = Offset(centerX, y + size.height * 0.12);
+      final end = Offset(centerX, y);
+      final paint = Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.bottomCenter,
+          end: Alignment.topCenter,
+          colors: [
+            green.withOpacity(opacity * 0.0),
+            cyan.withOpacity(opacity * 0.58),
+            gold.withOpacity(opacity * 0.82),
+          ],
+        ).createShader(Rect.fromPoints(start, end))
+        ..strokeWidth = 2.4 + i * 0.35
+        ..strokeCap = StrokeCap.round;
+
+      canvas.drawLine(start, end, paint);
+
+      final dropPaint = Paint()
+        ..style = PaintingStyle.fill
+        ..color = Colors.white.withOpacity(opacity * 0.74);
+      canvas.drawCircle(end, 2.6 + i * 0.25, dropPaint);
+    }
+
+    for (var i = 0; i < 2; i++) {
+      final ringProgress = (progress + i * 0.36) % 1.0;
+      final ringOpacity =
+          _fadeInOut(ringProgress, fadeInEnd: 0.05, fadeOutStart: 0.55) *
+          intensity;
+      final radius = size.width * (0.12 + ringProgress * 0.28);
+      final ringPaint = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.8
+        ..color = cyan.withOpacity(ringOpacity * 0.42);
+
+      canvas.drawCircle(Offset(centerX, bottomY), radius, ringPaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _SlideGestureMotionWavePainter oldDelegate) =>
+      oldDelegate.progress != progress || oldDelegate.intensity != intensity;
+}
+
+class _GestureHandMark extends StatelessWidget {
+  final double progress;
+  final double size;
+
+  const _GestureHandMark({required this.progress, required this.size});
+
+  @override
+  Widget build(BuildContext context) {
+    final wobble = math.sin(progress * math.pi * 2) * 0.035;
+    final iconSize = size * 0.76;
+
     return Transform.rotate(
-      angle: -0.2,
-      child: SizedBox(
-        width: 48,
-        height: 48,
+      angle: wobble,
+      child: Container(
+        width: size * 0.76,
+        height: size * 0.76,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          gradient: const RadialGradient(
+            colors: [Colors.white, Color(0xFF1EF17F), Color(0xFFC6A04E)],
+            stops: [0.0, 0.48, 1.0],
+          ),
+          border: Border.all(color: Colors.white, width: 2.2),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withOpacity(0.26),
+              blurRadius: 10,
+              offset: const Offset(0, 4),
+            ),
+            BoxShadow(
+              color: const Color(0xFFC6A04E).withOpacity(0.52),
+              blurRadius: 9,
+            ),
+          ],
+        ),
         child: Stack(
+          alignment: Alignment.center,
           children: [
-            Positioned(
-              top: 2,
-              left: 2,
-              child: Icon(
-                Icons.touch_app_rounded,
-                size: 38,
-                color: Colors.black.withOpacity(0.5),
-              ),
+            Icon(
+              Icons.touch_app_rounded,
+              size: iconSize * 0.72,
+              color: Colors.black.withOpacity(0.88),
             ),
-            const Positioned(
-              top: 1,
-              left: 0,
+            Transform.translate(
+              offset: Offset(-iconSize * 0.05, -iconSize * 0.05),
               child: Icon(
                 Icons.touch_app_rounded,
-                size: 38,
-                color: Colors.black,
-              ),
-            ),
-            const Positioned(
-              top: 0,
-              left: 0,
-              child: Icon(
-                Icons.touch_app_rounded,
-                size: 36,
+                size: iconSize * 0.68,
                 color: Colors.white,
               ),
             ),
