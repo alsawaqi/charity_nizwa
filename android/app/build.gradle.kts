@@ -34,7 +34,7 @@ android {
 }
 
 dependencies {
-    implementation("com.credopay.dynamic.sdk:bank_nizwa:1.0.52") // ✅ updated
+    implementation("com.credopay.dynamic.sdk:bank_nizwa:1.0.61") // ✅ updated
     implementation("com.google.code.gson:gson:2.10.1")
     implementation("androidx.activity:activity-ktx:1.8.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
